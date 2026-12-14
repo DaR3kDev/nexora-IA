@@ -1,0 +1,50 @@
+# Entorno virtual
+.venv/
+venv/
+env/
+ENV/
+
+# Caché de Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# Distribución / empaquetado
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# PyInstaller
+*.manifest
+*.pkg
+
+# Carpeta de trabajo generada (audios, clips, logs, JSON de progreso)
+workspace/
+
+# Archivos temporales del pipeline
+*_temp.wav
+*_bloque_temp.wav
+progreso_*.txt
+
+# Modelos descargados por faster-whisper
+models/
+*.bin
+
+# Logs
+*.log
+
+# Entorno de editores / IDE
+.vscode/
+.idea/
+*.swp
+
+# Sistema operativo
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/

@@ -1,0 +1,5 @@
+customtkinter==6.0.0
+faster-whisper==1.2.1
+opencv-python-headless==5.1.0.95
+pillow==11.3.0
+requests==2.34.2
