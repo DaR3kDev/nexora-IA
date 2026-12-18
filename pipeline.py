@@ -68,10 +68,14 @@ def _obtener_duracion_segundos(ruta_archivo: Path) -> float:
     return float(resultado.stdout.strip())
 
 
-def _formatear_perfil_hardware(perfil: Any) -> str:
+def _formatear_perfil_hardware(
+    perfil: Any,
+    modelo_forzado: str | None = None,
+) -> str:
     """Genera una línea legible con el hardware detectado y cómo se configura."""
     if perfil is None:
-        return "Perfil hardware: por defecto (sin detectar)"
+        modelo_txt = modelo_forzado or "por defecto"
+        return f"Perfil hardware: sin detectar | Ollama modelo={modelo_txt}"
 
     modo = str(getattr(perfil, "modo", "cpu"))
     gpu_nombre = getattr(perfil, "gpu_nombre", None)
@@ -79,12 +83,15 @@ def _formatear_perfil_hardware(perfil: Any) -> str:
     w_dev = getattr(perfil, "whisper_device", "cpu")
     w_comp = getattr(perfil, "whisper_compute_type", "int8")
     num_gpu = getattr(perfil, "ollama_num_gpu", -1)
+    modelo_perfil = getattr(perfil, "ollama_modelo", None)
+    modelo_efectivo = modelo_forzado or modelo_perfil or "qwen2.5:3b"
 
     extra_gpu = f" - {gpu_nombre}" if gpu_nombre else ""
-    extra_vram = f" ({vram_mb} MB)" if vram_mb else ""
+    extra_vram = f" ({vram_mb} MB)" if vram_mb is not None else ""
     return (
         f"Perfil hardware: {modo.upper()}{extra_gpu}{extra_vram} | "
-        f"Whisper: {w_dev} ({w_comp}) | Ollama num_gpu={num_gpu}"
+        f"Whisper: {w_dev} ({w_comp}) | "
+        f"Ollama: modelo={modelo_efectivo}, num_gpu={num_gpu}"
     )
 
 
@@ -106,8 +113,9 @@ def _llamar_moment_finder_bloque(
     max_clips: int = MAX_CLIPS_POR_BLOQUE,
     timeout: float | None = OLLAMA_TIMEOUT,
     perfil: Any = None,
+    model: str | None = None,
 ) -> list[dict]:
-    """Invoca buscar_momentos_con_ollama para un bloque pasando perfil si lo admite."""
+    """Invoca buscar_momentos_con_ollama para un bloque pasando perfil y model si los admite."""
     if not segmentos_bloque:
         return []
 
@@ -126,6 +134,8 @@ def _llamar_moment_finder_bloque(
         kwargs["max_clips"] = max_clips
     if perfil is not None and ("perfil" in params or acepta_kwargs):
         kwargs["perfil"] = perfil
+    if model and ("model" in params or acepta_kwargs):
+        kwargs["model"] = model
 
     resultado = buscar_momentos_con_ollama(segmentos_bloque, **kwargs)
     if not isinstance(resultado, list):
@@ -178,6 +188,7 @@ def _procesar_transcripcion_y_momentos_por_bloques(
     ruta_log: Path | None = None,
     timeout: float | None = OLLAMA_TIMEOUT,
     perfil: Any = None,
+    modelo_ollama: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     duracion_total = _obtener_duracion_segundos(ruta_wav)
     total_bloques = max(1, math.ceil(duracion_total / tamano_bloque))
@@ -248,6 +259,7 @@ def _procesar_transcripcion_y_momentos_por_bloques(
                         max_clips=MAX_CLIPS_POR_BLOQUE,
                         timeout=timeout,
                         perfil=perfil,
+                        model=modelo_ollama,
                     )
                     _agregar_momentos_unicos(
                         momentos_combinados,
@@ -277,6 +289,7 @@ def procesar_video_a_clips(
     ruta_video: str,
     carpeta_salida: str | None = None,
     limpiar_temp: bool = True,
+    modelo_ollama: str | None = None,
 ) -> list[Path]:
     """Ejecuta el flujo completo: video -> audio -> transcripción y momentos por bloque -> clips."""
     video_path = Path(ruta_video)
@@ -303,7 +316,7 @@ def procesar_video_a_clips(
         except Exception as exc:
             print(f"[Aviso] No se pudo detectar perfil de hardware: {exc}", flush=True)
 
-    _escribir_progreso(ruta_log, _formatear_perfil_hardware(perfil_hw))
+    _escribir_progreso(ruta_log, _formatear_perfil_hardware(perfil_hw, modelo_ollama))
     _escribir_progreso(ruta_log, "=== PASO 1/3: Extrayendo audio con FFmpeg ===")
     extraer_audio_wav(str(video_path), str(audio_temp))
 
@@ -318,6 +331,7 @@ def procesar_video_a_clips(
             ruta_log=ruta_log,
             timeout=OLLAMA_TIMEOUT,
             perfil=perfil_hw,
+            modelo_ollama=modelo_ollama,
         )
         if not segmentos:
             _escribir_progreso(ruta_log, "No se detectó voz en el audio.")
@@ -327,11 +341,25 @@ def procesar_video_a_clips(
             _escribir_progreso(ruta_log, "Ollama no devolvió momentos válidos.")
             return []
 
+        info_hw = None
+        if perfil_hw is not None:
+            info_hw = {
+                "modo": getattr(perfil_hw, "modo", None),
+                "gpu_vendor": getattr(perfil_hw, "gpu_vendor", None),
+                "gpu_nombre": getattr(perfil_hw, "gpu_nombre", None),
+                "vram_mb": getattr(perfil_hw, "vram_mb", None),
+                "whisper_device": getattr(perfil_hw, "whisper_device", None),
+                "whisper_compute_type": getattr(perfil_hw, "whisper_compute_type", None),
+                "ollama_num_gpu": getattr(perfil_hw, "ollama_num_gpu", None),
+                "ollama_modelo": modelo_ollama or getattr(perfil_hw, "ollama_modelo", None),
+            }
+
         reporte_json = salida_clips / "resumen_ia.json"
         reporte_json.write_text(
             json.dumps(
                 {
                     "video": str(video_path),
+                    "hardware": info_hw,
                     "segmentos": segmentos,
                     "momentos": momentos,
                 },
@@ -396,6 +424,11 @@ if __name__ == "__main__":
         help="Carpeta de salida para los clips (opcional)",
     )
     parser.add_argument(
+        "--modelo",
+        default=None,
+        help="Fuerza un modelo de Ollama específico (opcional)",
+    )
+    parser.add_argument(
         "--mantener-wav",
         action="store_true",
         help="Conserva el archivo .wav temporal en workspace",
@@ -406,5 +439,6 @@ if __name__ == "__main__":
         args.video,
         carpeta_salida=args.salida,
         limpiar_temp=not args.mantener_wav,
+        modelo_ollama=args.modelo,
     )
     print(f"\nProceso terminado. Clips generados: {len(clips)}")

@@ -231,6 +231,29 @@ def _normalizar_momentos(
     return normalizados[:max_clips]
 
 
+def _resolver_modelo(
+    perfil: Optional[Any] = None,
+    model: Optional[str] = None,
+) -> str:
+    """Obtiene el modelo desde el parámetro explícito, el perfil de hardware o DEFAULT_MODEL."""
+    if model and model.strip():
+        return model.strip()
+
+    perfil_uso = perfil
+    if perfil_uso is None and callable(detectar_perfil_hardware):
+        try:
+            perfil_uso = detectar_perfil_hardware()
+        except Exception:
+            perfil_uso = None
+
+    if perfil_uso is not None:
+        modelo_perfil = getattr(perfil_uso, "ollama_modelo", None)
+        if isinstance(modelo_perfil, str) and modelo_perfil.strip():
+            return modelo_perfil.strip()
+
+    return DEFAULT_MODEL
+
+
 def _resolver_num_gpu(
     perfil: Optional[Any] = None,
     num_gpu: Optional[int] = None,
@@ -287,12 +310,42 @@ def _consultar_ollama(
         return ""
 
 
+def _ejecutar_con_reintento_cpu(
+    prompt: str,
+    model: str,
+    timeout: Optional[float],
+    num_gpu_efectivo: int,
+) -> tuple[str, List[Dict[str, Any]]]:
+    """Consulta un modelo y reintenta en CPU si la primera respuesta viene vacía."""
+    respuesta = _consultar_ollama(
+        prompt,
+        model=model,
+        timeout=timeout,
+        num_gpu=num_gpu_efectivo,
+    )
+
+    if not respuesta.strip() and num_gpu_efectivo != 0:
+        print(
+            f"[moment_finder] Reintentando {model} en CPU (num_gpu=0) tras respuesta vacía/fallo con GPU...",
+            flush=True,
+        )
+        respuesta = _consultar_ollama(
+            prompt,
+            model=model,
+            timeout=timeout,
+            num_gpu=0,
+        )
+
+    candidatos = _extraer_json_array(respuesta)
+    return respuesta, candidatos
+
+
 def buscar_momentos_con_ollama(
     segmentos: List[Dict[str, Any]],
     min_clips: int = 1,
     max_clips: int = 2,
     timeout: Optional[float] = DEFAULT_TIMEOUT,
-    model: str = DEFAULT_MODEL,
+    model: Optional[str] = None,
     perfil: Optional[Any] = None,
     num_gpu: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
@@ -347,27 +400,31 @@ Transcripción:
 {transcripcion}
 """
 
+    modelo_efectivo = _resolver_modelo(perfil=perfil, model=model)
     num_gpu_efectivo = _resolver_num_gpu(perfil=perfil, num_gpu=num_gpu)
-    respuesta = _consultar_ollama(
-        prompt,
-        model=model,
+
+    respuesta, candidatos = _ejecutar_con_reintento_cpu(
+        prompt=prompt,
+        model=modelo_efectivo,
         timeout=timeout,
-        num_gpu=num_gpu_efectivo,
+        num_gpu_efectivo=num_gpu_efectivo,
     )
 
-    if not respuesta.strip() and num_gpu_efectivo != 0:
+    if not candidatos and modelo_efectivo != DEFAULT_MODEL:
         print(
-            "[moment_finder] Reintentando Ollama en CPU (num_gpu=0) tras respuesta vacía/fallo con GPU...",
+            f"[moment_finder] Fallback automático de '{modelo_efectivo}' a '{DEFAULT_MODEL}'...",
             flush=True,
         )
-        respuesta = _consultar_ollama(
-            prompt,
-            model=model,
+        respuesta_fb, candidatos_fb = _ejecutar_con_reintento_cpu(
+            prompt=prompt,
+            model=DEFAULT_MODEL,
             timeout=timeout,
-            num_gpu=0,
+            num_gpu_efectivo=num_gpu_efectivo,
         )
+        if candidatos_fb:
+            respuesta = respuesta_fb
+            candidatos = candidatos_fb
 
-    candidatos = _extraer_json_array(respuesta)
     if not candidatos:
         print(f"[DEBUG OLLAMA SIN CANDIDATOS]: {repr(respuesta[:300])}", flush=True)
 
@@ -386,7 +443,7 @@ def buscar_momentos_en_bloque(
     min_clips: int = 1,
     max_clips: int = 2,
     timeout: Optional[float] = DEFAULT_TIMEOUT,
-    model: str = DEFAULT_MODEL,
+    model: Optional[str] = None,
     perfil: Optional[Any] = None,
     num_gpu: Optional[int] = None,
 ) -> List[Dict[str, Any]]:

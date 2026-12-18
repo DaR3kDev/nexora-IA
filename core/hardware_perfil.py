@@ -14,6 +14,16 @@ class PerfilHardware:
     gpu_vendor: str = "cpu"  # "nvidia", "amd", "intel" o "cpu"
     gpu_nombre: Optional[str] = None
     vram_mb: Optional[int] = None
+    ollama_modelo: str = "qwen2.5:3b"
+
+
+def _elegir_modelo_ollama(modo: str, vram_mb: Optional[int]) -> str:
+    """Selecciona modelo de Ollama según modo y VRAM detectada."""
+    if modo == "nvidia_cuda" and vram_mb is not None and vram_mb >= 7500:
+        return "qwen2.5:7b"
+    if modo in ("nvidia_cuda", "amd_gpu") and vram_mb is not None and vram_mb >= 4000:
+        return "qwen3.5:4b"
+    return "qwen2.5:3b"
 
 
 def _consultar_nvidia_smi() -> tuple[bool, Optional[str], Optional[int]]:
@@ -89,7 +99,12 @@ def _detectar_gpu_windows() -> tuple[str, Optional[str], Optional[int]]:
             if isinstance(vram_bytes, (int, float)) and vram_bytes > 0:
                 vram_mb = int(vram_bytes // (1024 * 1024))
 
-            if "nvidia" in nombre_low or "geforce" in nombre_low or "rtx" in nombre_low or "gtx" in nombre_low:
+            if (
+                "nvidia" in nombre_low
+                or "geforce" in nombre_low
+                or "rtx" in nombre_low
+                or "gtx" in nombre_low
+            ):
                 candidatos_amd_nvidia.append(("nvidia", nombre, vram_mb))
             elif "amd" in nombre_low or "radeon" in nombre_low:
                 candidatos_amd_nvidia.append(("amd", nombre, vram_mb))
@@ -143,6 +158,7 @@ def detectar_perfil_hardware() -> PerfilHardware:
                 gpu_vendor="nvidia",
                 gpu_nombre=gpu_nv_nombre,
                 vram_mb=vram_nv,
+                ollama_modelo=_elegir_modelo_ollama("nvidia_cuda", vram_nv),
             )
 
     vendor, gpu_nombre, vram_mb = _detectar_gpu_windows()
@@ -160,11 +176,10 @@ def detectar_perfil_hardware() -> PerfilHardware:
                 gpu_vendor="nvidia",
                 gpu_nombre=nombre_final,
                 vram_mb=vram_final,
+                ollama_modelo=_elegir_modelo_ollama("nvidia_cuda", vram_final),
             )
 
     if vendor == "amd":
-        # En Windows CTranslate2 no usa ROCm nativo como CUDA; Whisper corre en CPU (int8)
-        # y Ollama puede aprovechar la GPU AMD si su runtime lo soporta.
         return PerfilHardware(
             modo="amd_gpu",
             whisper_device="cpu",
@@ -173,6 +188,7 @@ def detectar_perfil_hardware() -> PerfilHardware:
             gpu_vendor="amd",
             gpu_nombre=nombre_final,
             vram_mb=vram_final,
+            ollama_modelo=_elegir_modelo_ollama("amd_gpu", vram_final),
         )
 
     return PerfilHardware(
@@ -183,4 +199,5 @@ def detectar_perfil_hardware() -> PerfilHardware:
         gpu_vendor=vendor,
         gpu_nombre=nombre_final,
         vram_mb=vram_final,
+        ollama_modelo=_elegir_modelo_ollama("cpu", vram_final),
     )
