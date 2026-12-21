@@ -1,0 +1,620 @@
+//! Plain view state (no gpui types), so worker threads can build updates for it.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+/// Lines kept in the on-screen log (the full log goes to the log file).
+pub const LOG_LINES: usize = 500;
+
+pub const LAYOUTS: [&str; 4] = [
+    "Original",
+    "Horizontal 1080p",
+    "Vertical 9:16",
+    "Split 50/50",
+];
+pub const CAMERA_POSITIONS: [&str; 4] = ["Arriba izq.", "Arriba der.", "Abajo izq.", "Abajo der."];
+pub const DURATIONS: [&str; 4] = ["15 s", "30 s", "60 s", "90 s"];
+pub const DURATION_SECS: [u32; 4] = [15, 30, 60, 90];
+
+#[derive(Debug, Clone)]
+pub struct VideoItem {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl VideoItem {
+    pub fn new(path: PathBuf) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        Self { name, path }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolItem {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    /// Label of the button that fixes it ("Instalar", "Ir a descargar"); `None` = no button.
+    pub fix: Option<String>,
+}
+
+/// A finished clip, for the results list.
+#[derive(Debug, Clone)]
+pub struct ClipResult {
+    pub title: String,
+    /// Name of the video it comes from (or "Todos los videos" for the montage).
+    pub source: String,
+    pub secs: u32,
+    /// Why the AI chose it, if a skill asked for it.
+    pub note: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioState {
+    pub videos: Vec<VideoItem>,
+    pub layout_index: usize,
+    pub camera_index: usize,
+    pub duration_index: usize,
+    pub montage: bool,
+    /// Draw what is said on the clips.
+    pub subtitles: bool,
+    /// Niche or topic of the videos.
+    pub niche: String,
+    pub output_dir: Option<PathBuf>,
+    pub ready: bool,
+    pub running: bool,
+    pub progress: f32,
+    pub status: String,
+    pub log: VecDeque<String>,
+    pub last_output: Option<PathBuf>,
+    pub hardware_summary: String,
+    /// "Quedan unos 5 min"; empty when unknown.
+    pub eta: String,
+    /// Clips of the last job, in order (the montage first, if any).
+    pub results: Vec<ClipResult>,
+}
+
+impl Default for StudioState {
+    fn default() -> Self {
+        Self {
+            videos: Vec::new(),
+            layout_index: 0,
+            camera_index: 1,
+            duration_index: 3,
+            montage: false,
+            subtitles: true,
+            niche: String::new(),
+            output_dir: None,
+            ready: false,
+            running: false,
+            progress: 0.0,
+            status: "Detectando hardware…".into(),
+            log: VecDeque::new(),
+            last_output: None,
+            hardware_summary: "Detectando hardware…".into(),
+            eta: String::new(),
+            results: Vec::new(),
+        }
+    }
+}
+
+impl StudioState {
+    pub fn push_log(&mut self, line: impl Into<String>) {
+        if self.log.len() == LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(line.into());
+    }
+}
+
+pub const TEXT_SIZES: [&str; 3] = ["Pequeño", "Normal", "Grande"];
+pub const TEXT_POSITIONS: [&str; 3] = ["Abajo", "Centro", "Arriba"];
+pub const PICTURE_PLACES: [&str; 5] = [
+    "Arriba izq.",
+    "Arriba der.",
+    "Abajo izq.",
+    "Abajo der.",
+    "Centro",
+];
+
+/// A line of text on the video, in seconds of the original video.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CueItem {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// A frame of the preview (BGRA). The window takes it out of the state to draw it.
+#[derive(Clone)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl std::fmt::Debug for PreviewFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PreviewFrame({}x{})", self.width, self.height)
+    }
+}
+
+/// The clip open in "Editar video". The view changes it and sends
+/// [`Action::EditorChanged`]; the logic then refreshes the preview.
+#[derive(Debug, Clone)]
+pub struct EditorState {
+    /// A video is open.
+    pub open: bool,
+    /// Being opened.
+    pub loading: bool,
+    pub title: String,
+    /// Length of the original video, in seconds.
+    pub duration: f64,
+    /// Stretch of the original video that is kept.
+    pub start: f64,
+    pub end: f64,
+    /// Seconds since `start`.
+    pub position: f64,
+    pub playing: bool,
+    pub frame: Option<PreviewFrame>,
+    pub layout_index: usize,
+    pub camera_index: usize,
+    pub subtitles: bool,
+    pub cues: Vec<CueItem>,
+    /// Changed by hand: never rebuilt automatically.
+    pub cues_edited: bool,
+    /// Grows when the logic replaces `cues`.
+    pub cues_version: u64,
+    pub text_size: usize,
+    pub text_position: usize,
+    /// Volume of the video, 1.0 = as recorded.
+    pub voice: f32,
+    pub music: Option<PathBuf>,
+    pub music_volume: f32,
+    pub picture: Option<PathBuf>,
+    pub picture_place: usize,
+    /// Share of the frame's width.
+    pub picture_width: f32,
+    pub exporting: bool,
+    pub exported: Option<PathBuf>,
+    pub status: String,
+    pub failed: bool,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loading: false,
+            title: String::new(),
+            duration: 0.0,
+            start: 0.0,
+            end: 0.0,
+            position: 0.0,
+            playing: false,
+            frame: None,
+            layout_index: 0,
+            camera_index: 1,
+            subtitles: true,
+            cues: Vec::new(),
+            cues_edited: false,
+            cues_version: 0,
+            text_size: 1,
+            text_position: 0,
+            voice: 1.0,
+            music: None,
+            music_volume: 0.25,
+            picture: None,
+            picture_place: 1,
+            picture_width: 0.25,
+            exporting: false,
+            exported: None,
+            status: String::new(),
+            failed: false,
+        }
+    }
+}
+
+impl EditorState {
+    /// Length of the edited clip.
+    pub fn length(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupState {
+    pub hardware: Vec<String>,
+    pub profile: String,
+    pub tools: Vec<ToolItem>,
+    pub busy: bool,
+    pub progress: f32,
+    pub status: String,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self {
+            hardware: Vec::new(),
+            profile: "Detectando…".into(),
+            tools: Vec::new(),
+            busy: true,
+            progress: 0.0,
+            status: "Detectando hardware y herramientas…".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    /// "Using tool X" notes.
+    Tool,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub text: String,
+}
+
+/// Suggestions shown under the chat so a new user knows what to ask.
+pub const QUICK_PROMPTS: [&str; 4] = [
+    "¿Qué me falta para empezar?",
+    "Busca los videos de mi carpeta Videos y hazme clips verticales de 30 segundos",
+    "Explícame cómo funciona Nexora paso a paso",
+    "¿Cómo va el trabajo?",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct AssistantState {
+    pub messages: Vec<ChatMessage>,
+    pub thinking: bool,
+    /// Active AI provider, e.g. "Ollama (local) · qwen2.5:3b".
+    pub provider_label: String,
+}
+
+impl AssistantState {
+    pub fn push(&mut self, role: Role, text: impl Into<String>) {
+        self.messages.push(ChatMessage {
+            role,
+            text: text.into(),
+        });
+        // A long chat must not grow without limit.
+        if self.messages.len() > 200 {
+            self.messages.drain(..self.messages.len() - 200);
+        }
+    }
+
+    /// Appends streamed text to the last assistant message (or starts one).
+    pub fn append(&mut self, delta: &str) {
+        match self.messages.last_mut() {
+            Some(m) if m.role == Role::Assistant => m.text.push_str(delta),
+            _ => self.push(Role::Assistant, delta),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub local: bool,
+    pub needs_key: bool,
+    /// e.g. "••••3f9a", empty when no token is saved.
+    pub key_hint: String,
+    pub model: String,
+    pub model_placeholder: String,
+    pub base_url: String,
+    pub url_editable: bool,
+    pub key_url: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProvidersState {
+    pub items: Vec<ProviderItem>,
+    pub active: usize,
+    /// Provider shown in the editor.
+    pub selected: usize,
+    pub status: String,
+    pub busy: bool,
+    pub ollama_models: Vec<String>,
+    /// The assistant explains failed jobs on its own.
+    pub auto_help: bool,
+}
+
+/// A guide for the AI, as shown and edited on its page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SkillItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub active: bool,
+    /// Page it was downloaded from.
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepositoryItem {
+    /// "owner/name".
+    pub name: String,
+    pub description: String,
+    pub stars: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SkillsState {
+    pub items: Vec<SkillItem>,
+    /// Id of the skill in the editor.
+    pub selected: Option<String>,
+    /// Repositories found on GitHub.
+    pub repositories: Vec<RepositoryItem>,
+    /// The one that is open, and the names of its skills.
+    pub repository: Option<String>,
+    pub remote: Vec<String>,
+    pub busy: bool,
+    pub failed: bool,
+    pub status: String,
+}
+
+/// How a network is linked, and the account in use.
+#[derive(Debug, Clone)]
+pub struct NetworkItem {
+    pub name: &'static str,
+    pub note: &'static str,
+    pub steps: &'static [&'static str],
+    pub id_label: &'static str,
+    /// Empty = the network does not ask for it (also the next two).
+    pub secret_label: &'static str,
+    pub token_label: &'static str,
+    /// Address to register in the network's console.
+    pub redirect: &'static str,
+    pub app_id: String,
+    pub secret_hint: String,
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostState {
+    Waiting,
+    Working,
+    Done,
+    Failed,
+}
+
+/// How the video is doing on one network.
+#[derive(Debug, Clone)]
+pub struct PostResult {
+    pub name: &'static str,
+    pub state: PostState,
+    pub progress: f32,
+    pub text: String,
+    pub url: Option<String>,
+}
+
+pub const PRIVACY: [&str; 3] = ["Privado", "Oculto", "Público"];
+
+#[derive(Debug, Clone, Default)]
+pub struct SocialState {
+    pub items: Vec<NetworkItem>,
+    /// Grows when `items` is read again.
+    pub version: u64,
+    /// Network whose link is on screen.
+    pub selected: usize,
+    /// Networks ticked for the next video.
+    pub chosen: Vec<bool>,
+    pub video: Option<PathBuf>,
+    pub title: String,
+    pub text: String,
+    /// Grows when the logic replaces `title` or `text`.
+    pub form: u64,
+    /// YouTube only.
+    pub privacy: usize,
+    pub kids: bool,
+    /// Waiting for the permission in the browser.
+    pub linking: bool,
+    pub busy: bool,
+    pub publishing: bool,
+    pub results: Vec<PostResult>,
+    pub status: String,
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct KickItem {
+    pub title: String,
+    pub date: String,
+    /// 0 = unknown.
+    pub secs: f64,
+}
+
+pub const KICK_QUALITIES: [&str; 3] = ["1080p", "720p", "480p"];
+/// How much of each new stream is used.
+pub const KICK_HOURS: [(&str, Option<u32>); 4] = [
+    ("1 h", Some(1)),
+    ("2 h", Some(2)),
+    ("4 h", Some(4)),
+    ("Todo", None),
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct KickState {
+    pub items: Vec<KickItem>,
+    pub selected: Option<usize>,
+    /// Name and bytes per second.
+    pub qualities: Vec<(String, u64)>,
+    pub quality: usize,
+    /// Grows when another stream is opened.
+    pub version: u64,
+    pub busy: bool,
+    pub downloading: bool,
+    pub progress: f32,
+    pub status: String,
+    pub failed: bool,
+    /// Channels whose new streams become clips on their own.
+    pub streamers: Vec<String>,
+    pub auto: bool,
+    pub auto_quality: usize,
+    pub auto_hours: usize,
+    pub auto_delete: bool,
+    pub auto_status: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateState {
+    /// Version running now, e.g. "0.3.0".
+    pub current: String,
+    /// Newer version found, e.g. "0.4.0".
+    pub available: Option<String>,
+    /// What changed (release notes, shortened).
+    pub notes: String,
+    pub status: String,
+    pub busy: bool,
+    pub progress: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AppState {
+    pub studio: StudioState,
+    pub editor: EditorState,
+    pub skills: SkillsState,
+    pub social: SocialState,
+    pub kick: KickState,
+    pub setup: SetupState,
+    pub assistant: AssistantState,
+    pub providers: ProvidersState,
+    pub update: UpdateState,
+    /// Show the first-run guide.
+    pub onboarding: bool,
+}
+
+/// What the user did. The root crate's `bind` functions handle these.
+#[derive(Debug, Clone)]
+pub enum Action {
+    AddVideos(Vec<PathBuf>),
+    RemoveVideo(usize),
+    ClearVideos,
+    /// `None` = back to the default folder.
+    SetOutput(Option<PathBuf>),
+    /// Layout, camera, duration or montage changed (already applied to the state).
+    OptionsChanged,
+    Start,
+    Cancel,
+    OpenOutput,
+    /// Play a clip of the results list.
+    OpenClip(usize),
+    /// Open the folder that holds a clip.
+    RevealClip(usize),
+    // Skills
+    NewSkill,
+    SaveSkill(SkillItem),
+    DeleteSkill(String),
+    SetSkillActive(String, bool),
+    /// Niche or topic of the videos.
+    SetNiche(String),
+    /// Words, or a repository, to look for on GitHub.
+    SearchSkills(String),
+    OpenSkillRepository(String),
+    /// One of the open repository, by position.
+    DownloadSkill(usize),
+    // Social networks
+    /// Save the keys and link the account; an empty secret keeps the saved one.
+    LinkAccount {
+        index: usize,
+        id: String,
+        secret: String,
+        token: String,
+    },
+    UnlinkAccount(usize),
+    /// Stop waiting for the browser, or stop publishing.
+    CancelSocial,
+    /// Get a clip of the results list ready to publish.
+    PublishClip(usize),
+    PublishVideo(PathBuf),
+    /// Ask the AI for the text; carries the title typed so far.
+    WritePost(String),
+    Publish {
+        title: String,
+        text: String,
+    },
+    /// Open the network's console, or its page to upload by hand.
+    OpenNetwork {
+        index: usize,
+        console: bool,
+    },
+    OpenPost(usize),
+    // Kick
+    /// A link or a channel.
+    KickSearch(String),
+    KickSelect(usize),
+    KickDownload {
+        from: String,
+        to: String,
+        /// Start the clips when it is done.
+        clips: bool,
+    },
+    KickCancel,
+    KickFollow(String),
+    KickUnfollow(String),
+    /// An option of the automatic clips changed (already applied to the state).
+    KickAutoChanged,
+    /// Look for new streams now.
+    KickCheck,
+    // Video editor
+    /// Open a clip of the results list in the editor.
+    EditClip(usize),
+    /// Open any video in the editor.
+    EditVideo(PathBuf),
+    /// Something of [`EditorState`] changed (already applied): refresh the preview.
+    EditorChanged,
+    /// Use this file as background music.
+    EditorMusic(PathBuf),
+    /// Put this picture on top.
+    EditorPicture(PathBuf),
+    /// Files dropped on the editor: a video, music or a picture.
+    EditorImport(Vec<PathBuf>),
+    EditorExport,
+    EditorCancelExport,
+    EditorPlayExport,
+    EditorRevealExport,
+    /// The first-run guide was completed or skipped.
+    FinishOnboarding,
+    Detect,
+    Prepare,
+    /// Install or download everything that is missing.
+    InstallAll,
+    /// Fix one row of the tools list.
+    FixTool(usize),
+    OpenModels,
+    OpenLogs,
+    // Assistant
+    AssistantSend(String),
+    AssistantStop,
+    AssistantClear,
+    // AI providers
+    /// Make this provider the one used by the assistant and the clip finder.
+    UseProvider(usize),
+    SaveProvider {
+        index: usize,
+        key: Option<String>,
+        model: String,
+        base_url: String,
+    },
+    DeleteKey(usize),
+    TestProvider(usize),
+    RefreshOllamaModels,
+    SetAutoHelp(bool),
+    OpenUrl(String),
+    // Updates of the app itself
+    CheckUpdate,
+    /// Download the new version, replace the app and restart.
+    InstallUpdate,
+}

@@ -1,279 +1,312 @@
-# CLIPPER IA LOCAL
+# Nexora IA
 
-Aplicación de escritorio que genera **clips cortos virales** (estilo TikTok, Reels y Shorts) a partir de videos largos, usando **IA 100% local**. No requiere internet ni servicios en la nube: la transcripción y el análisis del contenido corren en tu propia máquina.
+Editor de clips con **IA 100 % local**, escrito en Rust con interfaz **gpui**. Toma uno o
+varios videos largos, transcribe la voz, deja que una IA local elija los mejores momentos y
+genera los clips (horizontal, vertical 9:16 o split 50/50 cámara + juego), y si quieres los
+une en un montaje.
 
-El flujo es completamente automático:
+- **Sistemas:** Windows, macOS y Linux (X11 y Wayland).
+- **CPU:** AMD Ryzen, Intel y Apple Silicon.
+- **GPU:** NVIDIA (CUDA/NVENC), AMD Radeon (ROCm/Vulkan, AMF o VAAPI), Intel (Vulkan,
+  Quick Sync) y Apple (Metal, VideoToolbox). Sin GPU, todo funciona en la CPU.
+- **Gamas:** el perfil se adapta solo, de un equipo de 4 GB de RAM a una GPU de 24 GB.
 
-1. Extrae el audio del video con **FFmpeg**.
-2. Transcribe la voz con **faster-whisper** (Whisper local).
-3. La IA (**Ollama** + `qwen2.5:3b`) analiza la transcripción y detecta los mejores 1-2 momentos por bloque.
-4. Corta esos momentos como clips con **FFmpeg**.
-5. (Opcional) Convierte los clips a formato **vertical 1080x1920** con división 50/50 (cámara arriba, juego abajo) para gameplay.
+## Cómo usa poca RAM
 
----
+| Técnica | Efecto |
+|---|---|
+| Tres fases separadas: transcribir → analizar con IA → editar | Whisper y el LLM nunca están en memoria a la vez: el pico es el **máximo** de los dos, no la suma |
+| Whisper y FFmpeg corren como procesos aparte, uno por bloque | La memoria vuelve al sistema al terminar cada bloque |
+| Audio extraído por bloques (5-10 min) directo del video | Nunca se escribe ni se carga el WAV completo |
+| Modelos Whisper cuantizados (`q5`) elegidos por RAM/VRAM | `small-q5_1` ≈ 700 MB en lugar de ≈ 1,5 GB |
+| `num_ctx` fijo (3-4 K) y `keep_alive: 0` al terminar | Ollama no reserva un KV-cache gigante y libera el modelo al acabar |
+| Cortar + reencuadrar en **una sola** pasada de FFmpeg | El video se codifica una vez, no dos, en modo split |
+| Montaje con `concat` y copia de streams | RAM constante sin importar cuántos clips se unan |
+| Salida de procesos leída con búfer acotado, log en pantalla limitado a 500 líneas | Nada crece sin límite |
+| Hilos limitados en gama baja (se deja un núcleo libre) | El equipo no se congela |
 
-## Características
+## Cómo elige y corta los clips
 
-- **Interfaz gráfica** (CustomTkinter, tema oscuro) con vista previa del video, log de progreso en vivo y selección de carpeta de salida.
-- **Detección adaptativa de hardware**: elige automáticamente el mejor perfil para tu GPU/CPU.
-  - NVIDIA con CUDA: Whisper en GPU (`float16`).
-  - AMD u otra GPU: Whisper en CPU, Ollama puede usar la GPU.
-  - Sin GPU dedicada: todo en CPU (`int8`).
-- **Procesamiento por bloques** de 10 minutos para no agotar la memoria en videos largos.
-- **Clips de 20 a 90 segundos** (ideal 25-60 s), sin solapamientos.
-- **Modo Split 50/50** con coordenadas ajustables en vivo para recortar la cámara del streamer y el gameplay.
-- **Duración máxima de clip** configurable (15, 30, 60 o 90 segundos).
-- **Modo CLI** (línea de comandos) para automatizar procesos.
+- **Lee todo lo que se dice.** El texto de cada bloque se reparte en tantas preguntas como
+  hagan falta para el contexto del modelo; los clips del bloque se reparten entre ellas. Los
+  modelos en la nube, con más contexto, leen el bloque de una vez.
+- **Corta en frases completas.** El inicio y el fin que propone la IA se mueven (hasta 8 s) al
+  límite de frase o pausa más cercano, sin pasar de la duración máxima.
+- **No transcribe dos veces.** Cada bloque transcrito se guarda en `<datos>/transcripts`, solo
+  en tu equipo: probar otro formato o retomar un trabajo cancelado reutiliza ese texto. Se
+  rehace si cambia el video, el modelo de voz o el idioma, y se conservan los 50 más
+  recientes. Puedes borrar la carpeta cuando quieras.
 
----
+## Perfiles por gama
 
-## Requisitos
+| Gama | Ejemplo | Whisper | IA (Ollama) | Bloque |
+|---|---|---|---|---|
+| Baja | 4-8 GB RAM, gráficos integrados | `base-q5_1` / `small-q5_1` (CPU) | `qwen2.5:1.5b` / `qwen2.5:3b` | 5 min |
+| Media | Ryzen 5 3400G + 16 GB, GTX 1650 | `small-q5_1` / `medium-q5_0` | `qwen2.5:3b` / `qwen3.5:4b` | 10 min |
+| Alta | RTX 4060 8 GB, RX 6700 XT, Arc A750, Mac 16 GB | `large-v3-turbo-q5_0` si Whisper usa la GPU; si no, `medium-q5_0` | `qwen2.5:7b` (NVIDIA, AMD o Mac con 8 GB+) / `qwen3.5:4b` | 10 min |
+| Entusiasta | GPU de 12 GB o más, Mac 32 GB+ | igual que Alta | igual que Alta | 10 min |
 
-### Software externo (obligatorio)
+Ollama usa la tarjeta por su cuenta (CUDA, ROCm o Metal), pero whisper.cpp solo usa la GPU con
+la versión CUDA en Windows (NVIDIA) y con Metal en Mac. En AMD, Intel y Linux transcribe con la
+CPU, así que se elige un modelo de voz más ligero para que no vaya lento. Si compilaste
+whisper.cpp con Vulkan, ROCm o CUDA, define `NEXORA_WHISPER_GPU=1` para usar los modelos de GPU.
 
-| Herramienta | Para qué sirve | Instalación |
-|---|---|---|
-| **Python 3.10+** | Ejecutar el proyecto | [python.org/downloads](https://www.python.org/downloads/) |
-| **FFmpeg** | Extraer audio y cortar clips | `winget install Gyan.FFmpeg` |
-| **Ollama** | Servidor de IA local (análisis de momentos) | [https://ollama.com/download](https://ollama.com/download) |
+El codificador de video se elige probando de verdad el driver (NVENC → AMF/QSV/VAAPI/
+VideoToolbox) y, si falla, cae a `libx264`. Si la GPU falla en Whisper u Ollama, se
+reintenta en CPU automáticamente.
 
-### Modelo de IA
+## Requisitos: se instalan con un botón
 
-El proyecto usa el modelo **`qwen2.5:3b`** de Ollama. Debes descargarlo una sola vez:
+En **Equipo y modelos**, el botón **Instalar todo lo que falta** deja el equipo listo; cada
+herramienta que falta tiene además su propio botón (**Instalar**, **Iniciar**, **Descargar** o
+**Ir a descargar**). Desde la consola: `NexoraIA --install` (o `--install ffmpeg whisper ollama`).
 
-```bash
-ollama pull qwen2.5:3b
-```
+| Herramienta | Windows | macOS | Linux |
+|---|---|---|---|
+| FFmpeg y FFprobe | `winget install Gyan.FFmpeg` | `brew install ffmpeg` | `pkexec apt-get/dnf/pacman/zypper` (el sistema pide tu contraseña) |
+| whisper.cpp | zip oficial: CUDA si hay NVIDIA, si no CPU (y CPU si la de GPU no arranca) | `brew install whisper-cpp` | `tar.gz` oficial |
+| Ollama | `winget install Ollama.Ollama` y lo inicia | abre la página de descarga | abre la página de descarga |
+| Modelos | se descargan una sola vez a la carpeta de datos | igual | igual |
 
-### Python
+Lo que no se puede instalar solo (sin `winget`, sin Homebrew, Ollama en macOS/Linux) abre la
+página oficial de descarga; después basta pulsar **Volver a revisar**. whisper.cpp se guarda
+en `<datos>/bin`, así que no hace falta tocar el `PATH` ni reiniciar.
 
-Requiere **Python 3.10 o superior**. Las dependencias están en `requirements.txt`:
+Las herramientas se buscan en: la variable `NEXORA_<NOMBRE>` (p. ej. `NEXORA_WHISPER_CLI`), la
+carpeta `bin/` junto al ejecutable, `<datos>/bin`, el `PATH` y las carpetas donde instalan
+`winget` y Homebrew (para encontrar lo recién instalado sin reiniciar la app).
 
-```
-customtkinter==6.0.0
-faster-whisper==1.2.1
-opencv-python-headless==5.1.0.95
-pillow==11.3.0
-requests==2.34.2
-```
+## Actualizar Nexora
 
-### Hardware recomendado
+Al abrir, Nexora busca una versión nueva en las releases de GitHub del proyecto. Si la hay,
+aparece un aviso en la barra lateral y en **Equipo y modelos → Nexora** con el botón
+**Actualizar ahora**: descarga la aplicación completa, comprueba su suma SHA-256, reemplaza el
+ejecutable y se reinicia. Si algo falla se conserva la versión actual. Ajustes, modelos y
+tokens no se tocan.
 
-- **Mínimo**: CPU de 4 núcleos, 8 GB de RAM (funciona, pero lento).
-- **Recomendado**: GPU NVIDIA con CUDA + 8 GB de VRAM para acelerar la transcripción.
-- Con GPU NVIDIA se aprovecha CUDA en Whisper; sin ella, el proceso corre en CPU con `int8`.
+Para publicar una versión: sube `version` en `Cargo.toml`, crea la etiqueta
+`nexora-vX.Y.Z` con ese mismo número y súbela; el workflow compila Windows, macOS y Linux y
+adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
+público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
----
+## Asistente automático (Strands Agents)
 
-## Instalación paso a paso (Windows)
+La pestaña **Asistente** es un chat con un agente hecho con
+[Strands Agents](https://strandsagents.com) (crate `strands`, SDK oficial en Rust). No hace
+falta saber cómo funciona la app: se le pide con palabras normales, por ejemplo «haz clips
+verticales de 30 segundos con los videos de mi carpeta Descargas», y el agente usa
+herramientas que hacen lo mismo que los botones:
 
-### 1. Instalar Python
+| Herramienta | Qué hace |
+|---|---|
+| `estado_app` | equipo, herramientas instaladas, videos, opciones, IA activa |
+| `buscar_videos` / `agregar_videos` / `quitar_videos` | busca en Videos, Descargas, Escritorio o una ruta y llena la lista |
+| `configurar_edicion` | formato, cámara, duración, montaje, subtítulos, carpeta de salida |
+| `generar_clips` / `cancelar_trabajo` / `estado_trabajo` | lanza, cancela y sigue el trabajo |
+| `preparar_modelos` / `abrir_carpeta` | descarga modelos y abre carpetas |
 
-Descarga e instala Python 3.10 o superior desde [python.org/downloads](https://www.python.org/downloads/).
-Marca la casilla **"Add Python to PATH"** durante la instalación.
+Si un trabajo falla y la casilla «que el asistente me explique» está activa, el asistente
+explica el error por sí solo. El agente corre en un único hilo con un runtime tokio mínimo
+que solo se crea al primer mensaje, y con Ollama el modelo se descarga de memoria antes de
+empezar a transcribir, para que Whisper y la IA nunca ocupen RAM al mismo tiempo.
 
-Verifica que quedó instalado:
+## Varias IAs: token o Llama local
 
-```powershell
-python --version
-```
+La pestaña **IA** permite elegir la IA del asistente y del buscador de momentos:
 
-### 2. Instalar FFmpeg
+| IA | Qué necesita |
+|---|---|
+| Llama local (Ollama) — por defecto | nada: instalar Ollama; gratis y privado |
+| llama.cpp / LM Studio | dirección del servidor local (`llama-server`, puerto 8080; LM Studio, 1234) |
+| Ollama Cloud, OpenAI, Anthropic (Claude), Google Gemini, Groq, OpenRouter, DeepSeek, Mistral | pegar el token y pulsar Guardar |
+| Otro compatible con OpenAI | dirección, modelo y token opcional |
 
-Abre PowerShell y ejecuta:
+Los tokens se guardan en el almacén seguro del sistema (Administrador de credenciales de
+Windows, Llavero de macOS, Secret Service en Linux) con el crate `keyring`; nunca en
+`settings.json` ni en los registros. Si no hay token guardado se leen las variables
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`,
+`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY` o `MISTRAL_API_KEY`. «Probar conexión» envía un
+mensaje corto para comprobar token y modelo. Con IAs en la nube, la transcripción y los
+mensajes del chat se envían a ese servicio; con Ollama o llama.cpp todo queda en el equipo.
 
-```powershell
-winget install Gyan.FFmpeg
-```
-
-Cierra y vuelve a abrir la terminal para que el `PATH` se actualice. Verifica:
-
-```powershell
-ffmpeg -version
-ffprobe -version
-```
-
-> El proyecto usa tanto `ffmpeg` como `ffprobe`. Ambos vienen incluidos en el paquete de Gyan.FFmpeg.
-
-### 3. Instalar Ollama
-
-1. Descarga Ollama desde [https://ollama.com/download](https://ollama.com/download).
-2. Instálalo y asegúrate de que esté **en ejecución** (el servicio corre en `http://localhost:11434`).
-3. Descarga el modelo:
-
-```bash
-ollama pull qwen2.5:3b
-```
-
-Verifica que Ollama responde:
-
-```bash
-ollama list
-```
-
-> Debe aparecer `qwen2.5:3b` en la lista. La aplicación **requiere que Ollama esté activo** mientras procesas un video.
-
-### 4. Descargar el proyecto y crear el entorno virtual
-
-Ubícate en la carpeta del proyecto y crea un entorno virtual:
-
-```powershell
-cd "ruta\a\ia local"
-python -m venv .venv
-```
-
-Actívalo:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-> Si PowerShell bloquea la activación, ejecuta primero:
-> `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
-
-### 5. Instalar las dependencias de Python
-
-Con el entorno virtual activado:
-
-```powershell
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-> La primera vez que transcribas un video, `faster-whisper` descargará automáticamente el modelo Whisper (por defecto `small`). Esto requiere conexión a internet solo esa vez.
-
----
+Para que el asistente use herramientas con Ollama conviene un modelo con soporte de
+herramientas (qwen2.5, qwen3, llama3.1/3.2, mistral).
 
 ## Uso
 
-### Interfaz gráfica (recomendado)
+La primera vez, una guía de tres pasos explica qué hace Nexora, instala lo que falta con un
+botón y deja elegir entre IA local o en la nube (se puede saltar; `NEXORA_ONBOARDING=1` la
+muestra otra vez). Después:
+
+- Arrastra videos o una carpeta a cualquier parte de la ventana (o pulsa «Agregar videos»).
+- Mientras trabaja se ve el tiempo restante estimado; al terminar llega un aviso del sistema,
+  aunque tengas otra ventana delante.
+- Los clips aparecen en «Crear clips», con su título, el video de origen y la
+  duración, y botones para verlos, editarlos o abrir su carpeta (el montaje, si lo hay, sale primero).
 
 ```powershell
-python desktop_app.py
+cargo run --release                       # aplicación de escritorio
+cargo run --release -- --hardware         # equipo detectado, perfil y herramientas
+cargo run --release -- --prepare          # descarga los modelos
+cargo run --release -- --process a.mp4 b.mp4 --layout vertical --max-clip 60 --montage
 ```
 
-Pasos dentro de la app:
+Opciones de `--process`: `-o/--output`, `--layout original|horizontal|vertical|split`,
+`--camera 1-4`, `--max-clip`, `--montage`, `--subtitles`, `--skills`, `--niche`, `--language`, `--ollama-model`,
+`--whisper-model`, `--software-encoder`, `--keep-temp`. Opción general: `--home CARPETA`.
 
-1. Pulsa **"Seleccionar video (.mp4)"** y elige tu archivo.
-2. Elige el **Modo de exportación**:
-   - `Sin Split (Normal)` / `Solo sacar clips`: genera los clips horizontales originales.
-   - `Split 50/50`: genera clips verticales 1080x1920 con cámara arriba y juego abajo.
-3. Si usas Split 50/50, ajusta las coordenadas con los deslizadores (verás las cajas **CAM** en cian y **GAME** en amarillo sobre la vista previa).
-4. Elige la **Duración máxima del clip** (15 / 30 / 60 / 90 seg).
-5. Pulsa **"Generar clips"** y observa el progreso en el panel de log.
-6. Al terminar, pulsa **"Abrir carpeta de salida"** para ver los resultados.
+Datos (ajustes, modelos, registros): `%LOCALAPPDATA%\NexoraIA`,
+`~/Library/Application Support/NexoraIA` o `~/.local/share/nexora-ia`. Con un archivo
+`.portable` junto al ejecutable se usa `./data`. Cada carpeta de salida incluye
+`resumen_ia.json` (segmentos y momentos).
 
-### Línea de comandos (CLI)
+## Subtítulos y editor de video
 
-```powershell
-# Procesar un video (los clips se guardan en workspace/clips_<nombre>/)
-python pipeline.py "C:\ruta\video.mp4"
+Con «Poner subtítulos» (activado de serie en la app; `--subtitles` en consola) FFmpeg dibuja
+lo que se dice en la misma pasada del corte, con la transcripción que ya existe. Necesita un
+FFmpeg con libass; si no lo tiene, los clips salen sin subtítulos y el registro lo avisa.
 
-# Especificar carpeta de salida
-python pipeline.py "C:\ruta\video.mp4" -o "C:\salida\mis_clips"
+**Editar video** abre un clip (botón «Editar» de la lista, o arrastrándolo) con vista previa y
+sonido. Se puede recortar o alargar, cambiar el formato, corregir o agregar textos y sumar
+música y un logo. «Guardar video» crea `…_editado.mp4` junto al clip, sin tocar el original.
 
-# Conservar el .wav temporal (útil para depurar)
-python pipeline.py "C:\ruta\video.mp4" --mantener-wav
-```
+- Cada clip guarda en `<datos>/edits` cómo se hizo, así que se edita desde el video original.
+  Los clips anteriores a esta función se abren tal cual, sin sus textos.
+- gpui no trae reproductor: FFmpeg envía los fotogramas y el sonido (crate `rodio`). La vista
+  previa y el archivo final usan los mismos filtros. En Linux, compilar necesita `libasound2-dev`.
 
-Si no pasas ningún video, se procesa por defecto `workspace/prueba.mp4`.
+## Skills
 
----
+Una skill es una guía escrita que cualquier IA (local o en la nube) sigue al elegir y titular
+los clips. En **Skills** se activan, se editan y se crean; viene incluida
+`viral-niche-benchmarks`. El campo «Nicho o tema» de «Crear clips» les da contexto. Con una
+skill activa, cada clip indica en la lista y en `resumen_ia.json` qué patrón se aplicó y qué
+conviene revisar.
 
-## Estructura del proyecto
+- Usan el formato abierto `SKILL.md`, en `<datos>/skills/<nombre>/`.
+- «Buscar en GitHub» encuentra repositorios por tema o abre uno por su enlace. Solo se descarga
+  el texto, nunca sus programas, y queda apagada hasta que la leas y la actives.
+- La IA no busca en internet al crear clips: las referencias de nicho son patrones generales,
+  no datos verificados en vivo.
+- Un modelo local recibe hasta 3500 caracteres de skills (2500 en gama baja), repartidos entre
+  las activas; uno en la nube, 20 000.
 
-```
-ia local/
-├── desktop_app.py            # Interfaz gráfica (CustomTkinter)
-├── pipeline.py              # Orquesta el flujo completo video -> clips
-├── stylizer.py              # Formato vertical 50/50 (cámara + gameplay)
-├── requirements.txt         # Dependencias de Python
-├── ClipperIALocal.spec      # Configuración de PyInstaller (app sin consola)
-├── ClipperIA.spec           # Configuración de PyInstaller (con consola)
-├── config/
-│   └── hardware_profile.py  # Perfil de hardware y modelos recomendados
-├── core/
-│   ├── audio_extractor.py   # Extrae audio WAV con FFmpeg
-│   ├── transcriber.py       # Transcripción con faster-whisper
-│   ├── moment_finder.py     # Detección de momentos con Ollama
-│   ├── clip_cutter.py       # Corte de clips con FFmpeg
-│   └── hardware_perfil.py   # Detección de GPU y ajuste de rendimiento
-└── workspace/               # Carpeta de trabajo (se crea automáticamente)
-```
+## Directos de Kick
 
-### Detalle de los módulos
+**Directos de Kick** trae un directo grabado por su enlace (o elige uno del canal), en la
+calidad y el tramo que quieras; 720p pesa como mucho 1,6 GB por hora. «Descargar y sacar clips» sigue
+solo hasta el final.
 
-- **`pipeline.py`**: divide el video en bloques de 10 minutos, transcribe cada bloque, pide a la IA 1-2 momentos por bloque y luego corta los clips.
-- **`core/transcriber.py`**: carga `faster-whisper` reutilizando el modelo en memoria y hace fallback a CPU si falla CUDA.
-- **`core/moment_finder.py`**: consulta la API de Ollama en `http://localhost:11434/api/generate` pidiendo un JSON con los momentos destacados y los normaliza (20-90 s, sin solapamientos, con reintento en CPU si falla la GPU).
-- **`core/clip_cutter.py`**: corta con FFmpeg re-codificando para cortes precisos (H.264 + AAC).
-- **`core/hardware_perfil.py`**: detecta GPU NVIDIA/AMD/Intel y decide el dispositivo de Whisper y el `num_gpu` de Ollama.
-- **`stylizer.py`**: aplica recortes (`crop`) y apila (`vstack`) cámara y juego en un video vertical 1080x1920.
+También se puede **seguir a streamers**: cada 10 minutos Nexora mira si alguno terminó un
+directo, lo descarga y saca los clips en segundo plano, de uno en uno y sin interrumpir el
+trabajo del usuario. Tiene que estar abierta (puede estar minimizada); al abrirla recupera
+hasta 3 directos por canal. Los clips quedan en `Directos de Kick/<directo>/`.
 
----
+- Si la descarga se corta o cierras Nexora, sigue donde iba; un directo ya descargado no se
+  baja otra vez. Si fallan los clips, lo intenta hasta 3 veces.
+- Antes de descargar comprueba el espacio: por un momento hace falta el doble de lo que pesa.
+- Mientras trabaja, el equipo no se suspende. Solo se abre una ventana por carpeta de datos.
+- Habla directamente con Kick, sin páginas de descarga ni programas extra. Kick no documenta
+  esas direcciones: si las cambia, hay que actualizar `video/kick.rs`.
+- No sirve para directos en curso ni solo para suscriptores.
+- Descarga solo directos tuyos o de quien te haya dado permiso.
 
-## Resultados
+## Redes sociales
 
-Los clips se guardan por defecto en:
+**Redes** vincula YouTube, TikTok, Instagram y X y publica un video en varias a la vez. La IA
+puede escribir el título, la descripción y los hashtags con lo que se dice en el clip. Nada se
+publica sin pulsar el botón.
 
-```
-workspace/clips_<nombre_del_video>/
-```
+Cada red exige una app propia de desarrollador; la página explica los pasos de cada una.
 
-Cada clip se nombra `01_<titulo>.mp4`, `02_<titulo>.mp4`, etc., y junto a ellos se genera un archivo **`resumen_ia.json`** con:
-
-- El video procesado.
-- Todos los segmentos transcritos (inicio, fin, texto).
-- Los momentos detectados por la IA (inicio, fin, título).
-
-En modo Split 50/50, los clips estilizados se guardan en una carpeta adicional:
-
-```
-workspace/clips_<nombre_del_video>_split50/
-```
-
----
-
-## Compilar un ejecutable (.exe)
-
-El proyecto incluye dos configuraciones de PyInstaller. Primero instala PyInstaller:
-
-```powershell
-pip install pyinstaller
-```
-
-Luego compila con una de las opciones:
-
-```powershell
-# Versión sin consola (app de escritorio normal)
-pyinstaller ClipperIALocal.spec
-
-# Versión con consola visible (útil para depurar)
-pyinstaller ClipperIA.spec
-```
-
-El ejecutable quedará en la carpeta `dist/`.
-
-> Nota: FFmpeg y Ollama **no** se incluyen en el ejecutable; deben estar instalados en el sistema y accesibles desde el `PATH`.
-
----
-
-## Solución de problemas
-
-| Problema | Causa probable | Solución |
+| Red | Cómo llega el video | Límites de la red |
 |---|---|---|
-| `ffmpeg no se reconoce como comando` | FFmpeg no está en el `PATH` | Reinstala con `winget install Gyan.FFmpeg` y reabre la terminal |
-| `[moment_finder] Aviso al consultar Ollama` | Ollama no está corriendo | Abre Ollama y verifica con `ollama list` |
-| `model 'qwen2.5:3b' not found` | Falta el modelo | Ejecuta `ollama pull qwen2.5:3b` |
-| Uso de memoria muy alto / se congela | Video muy largo o poca RAM | Procesa videos más cortos o cierra otras apps |
-| Transcripción muy lenta | Sin GPU / perfil CPU | Normal en CPU. Instala GPU NVIDIA + CUDA para acelerar |
-| `falló CUDA ... Cayendo a CPU` | CUDA no disponible para CTranslate2 | Es automático; sigue funcionando aunque más lento |
-| Los clips 50/50 recortan mal | Coordenadas del split | Ajusta los deslizadores CAM/GAME viendo la vista previa |
+| YouTube | en privado, oculto o público | queda en privado hasta que Google verifique el proyecto |
+| TikTok | borrador en el buzón; se termina en el celular | la app necesita aprobación (o modo Sandbox) |
+| Instagram | Reel público | cuenta profesional unida a una página de Facebook; hasta 300 MB |
+| X | publicación pública | X cobra por cada una |
 
----
+Sin vincular nada, «Subir a mano» abre la web de la red y la carpeta del video. El permiso se
+da en el navegador (OAuth con PKCE, retorno a `http://127.0.0.1:8934/callback/`): Nexora nunca
+ve la contraseña. Claves y tokens van al almacén seguro del sistema.
 
-## Notas
+## Arquitectura
 
-- Todo el procesamiento es **local y privado**: no se envían datos a ningún servidor externo.
-- El archivo `.wav` temporal se elimina al terminar (usa `--mantener-wav` en CLI para conservarlo).
-- La primera ejecución descarga el modelo de Whisper; las siguientes veces es mucho más rápido.
+Tomada de LongshotLauncher: un paquete binario en la raíz con un módulo por
+funcionalidad, y la interfaz en un crate aparte (`ui/`) para que cambiar la lógica no
+recompile las vistas.
+
+```
+.
+├── Cargo.toml            # workspace (miembro: ui) + paquete nexora-ia (bin NexoraIA)
+├── rust-toolchain.toml   # versión fija de Rust
+├── AGENTS.md             # reglas de estructura del proyecto
+├── build.rs              # Windows: información de versión en el .exe
+├── ui/                   # crate nexora-ui: SOLO vistas gpui y estado de vista
+│   └── src/
+│       ├── lib.rs        # run(), Bindings, Ui
+│       ├── window.rs     # ventana, pestañas, canal de actualizaciones entre hilos
+│       ├── state.rs      # AppState / Action (sin tipos gpui)
+│       ├── studio.rs     # pestaña Crear clips
+│       ├── editor.rs     # pestaña Editar video
+│       ├── skills.rs     # pestaña Skills
+│       ├── kick.rs       # pestaña Directos de Kick
+│       ├── social.rs     # pestaña Redes
+│       ├── setup.rs      # pestaña Equipo y modelos
+│       ├── assistant.rs  # pestaña Asistente (chat)
+│       ├── providers.rs  # pestaña IA (proveedores y tokens)
+│       ├── input.rs (+ input/area.rs)  # campos de texto (adaptado de gpui examples/input.rs, Apache-2.0)
+│       ├── widgets.rs    # botones, selectores, casillas, barra de progreso
+│       └── theme.rs
+└── src/
+    ├── main.rs                 # argumentos, ventana o modo consola, llamada a cada bind
+    ├── app/                    # unión entre la ventana y la lógica
+    │   ├── session.rs          # estado compartido UI ↔ hilos (Arc<Mutex>, guard())
+    │   ├── studio.rs           # bind de Crear clips: videos, opciones, lanzar/cancelar
+    │   ├── editor.rs           # bind de Editar video: abrir, vista previa, exportar
+    │   ├── skills.rs           # bind de Skills
+    │   ├── kick.rs (+ kick/watch.rs)  # bind de Kick y vigilancia de streamers
+    │   ├── social.rs           # bind de Redes: vincular, escribir con IA, publicar
+    │   ├── setup.rs            # bind de Equipo: detección, herramientas, preparar modelos
+    │   └── cli.rs              # --hardware, --prepare, --process
+    ├── ai/                     # todo lo de IA
+    │   ├── whisper.rs          # transcripción con whisper.cpp
+    │   ├── models.rs           # catálogo y descarga de modelos Whisper
+    │   ├── llm.rs              # Ollama y búsqueda de momentos (local o proveedor)
+    │   ├── moments.rs          # prompt, extracción y normalización de momentos
+    │   ├── skills.rs (+ skills/github.rs)  # guías para la IA y descarga de GitHub
+    │   ├── providers.rs (+ providers/catalog.rs)   # IAs disponibles y modelos Strands
+    │   └── assistant.rs (+ assistant/tools.rs, tests.rs)  # agente Strands
+    ├── video/                  # edición
+    │   ├── media.rs (+ media/encoder.rs)  # FFmpeg/FFprobe, codificador por hardware
+    │   ├── editor.rs           # cortes, formatos, split 50/50, montaje
+    │   ├── subtitles.rs        # subtítulos ASS
+    │   ├── compose.rs          # clip en edición: filtros de vista previa y exportación
+    │   ├── player.rs           # reproducción de la vista previa
+    │   ├── recipe.rs           # cómo se hizo cada clip
+    │   ├── kick.rs             # directos grabados de Kick
+    │   └── pipeline.rs (+ pipeline/preflight, transcription, analysis, editing, report)
+    ├── social/                 # redes: oauth, cuentas, youtube, tiktok, instagram, x
+    ├── system/                 # el equipo
+    │   ├── hardware.rs (+ hardware/windows.rs, linux.rs, macos.rs)
+    │   └── profile.rs          # perfil adaptativo por gama
+    └── infra/                  # utilidades de base
+        ├── home.rs             # carpeta de datos y ajustes JSON
+        ├── diagnostics.rs      # registro con rotación a 1 MiB
+        ├── fsx.rs              # escritura atómica, nombres de archivo seguros
+        ├── process.rs          # búsqueda y ejecución de herramientas (cancelable)
+        └── secrets.rs          # tokens en el almacén seguro del sistema
+```
+
+Sin runtime async en la app: el trabajo pesado va en `std::thread` y vuelve a la interfaz con
+`Ui::update` (el equivalente gpui de `upgrade_in_event_loop`). Errores con `anyhow`. La única excepción es el
+asistente: Strands es async, así que su hilo usa un runtime tokio de un solo hilo creado
+bajo demanda.
+
+## Desarrollo
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --all
+```
