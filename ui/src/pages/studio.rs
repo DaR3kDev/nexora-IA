@@ -185,6 +185,22 @@ impl MainWindow {
                     ),
                 ))
             })
+            .when(s.layout_index == 3 && s.videos_len > 0, |d| {
+                d.child(button(
+                    "find-camera",
+                    if s.finding_camera {
+                        "Buscando la cámara…"
+                    } else {
+                        "Encontrar la cámara"
+                    },
+                    false,
+                    idle && !s.finding_camera,
+                    cx.listener(|this, _, _, cx| {
+                        this.dispatch(Action::FindCamera);
+                        cx.notify();
+                    }),
+                ))
+            })
             .when(s.layout_index == 3 && s.camera_index == CAMERA_DRAWN, |d| {
                 d.child(camera_picker(
                     "camera-place",
@@ -577,6 +593,7 @@ pub(crate) struct StudioView {
     layout_index: usize,
     camera_index: usize,
     camera_box: CameraBox,
+    finding_camera: bool,
     quality_index: usize,
     duration_index: usize,
     count_index: usize,
@@ -601,6 +618,7 @@ impl crate::state::StudioState {
             layout_index: self.layout_index,
             camera_index: self.camera_index,
             camera_box: self.camera_box,
+            finding_camera: self.finding_camera,
             quality_index: self.quality_index,
             duration_index: self.duration_index,
             count_index: self.count_index,

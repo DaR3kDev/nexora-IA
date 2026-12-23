@@ -395,6 +395,15 @@ impl Render for MainWindow {
     }
 }
 
+/// The icon of the window: Linux takes it from here; Windows, from the program.
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let picture = image::load_from_memory(include_bytes!("../../../assets/nexora.png"));
+    Some(Arc::new(picture.ok()?.into_rgba8()))
+}
+
 /// Opens the window and runs the app. `bind` registers the logic's handlers and can
 /// start background work (hardware detection) with the given [`Ui`].
 pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
@@ -418,6 +427,7 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                     title: Some("Nexora IA — Editor de clips con IA local".into()),
                     ..Default::default()
                 }),
+                icon: window_icon(),
                 ..Default::default()
             };
             cx.open_window(options, move |window, cx| {

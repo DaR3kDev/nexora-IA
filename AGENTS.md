@@ -19,7 +19,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
     Ollama) y `onboarding`.
   - `ai/`: `whisper` (con sus modelos y Vulkan), `llm`, `moments` (con las notas y los gustos),
     `providers` (con precios y registro de uso) y `skills`.
-  - `video/`: `media` (FFmpeg), `clip/` (corte, edición, reproductor, receta e historial),
+  - `video/`: `media` (FFmpeg), `clip/` (corte, edición, búsqueda de la cámara, reproductor, receta e historial),
     `audio/` (volumen y micrófono), `subtitles`, `kick` y `pipeline` (el trabajo completo).
   - `social/` (publicar en redes), `system/` (hardware y perfil) e `infra/` (carpeta de datos, registro,
     archivos, procesos, tokens).
@@ -56,12 +56,17 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Errores con `anyhow`; escritura de archivos con `fsx::atomic_write`; registro con
   `diagnostics::write`.
 
+- `packaging/`: los instaladores de cada sistema, que arma el CI. Instalan para el usuario, sin administrador, para que
+  el actualizador pueda reemplazar el ejecutable. `firmar.sh` firma cada versión publicada; la clave privada nunca se
+  sube al repositorio ni a GitHub.
+
 ## Reglas
 
 - Poca RAM: Whisper y la IA nunca cargados a la vez; nada de leer videos enteros en memoria.
 - Nada se publica en una red sin que el usuario pulse el botón; el asistente no tiene esa herramienta.
 - Tokens solo en el almacén seguro del sistema (`infra/secrets.rs`); nunca en ajustes ni registros.
 - Ramas: `rama → developer → main`, siempre con pull request; nada se sube directo a `developer` ni a `main`.
+- Lo que note quien usa la app se cuenta en `CHANGELOG.md`, en «Sin publicar», con palabras sencillas.
 - La versión es la misma en `Cargo.toml` y `ui/Cargo.toml`. Dependabot propone las de las dependencias; una versión
   mayor se une solo tras probar la app.
 - Antes de subir cambios: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`
