@@ -1,0 +1,45 @@
+# Publica una versión al subir su etiqueta: nexora-vX.Y.Z, con el mismo número que Cargo.toml.
+# La app la encuentra y se actualiza sola.
+name: Publicar versión
+
+on:
+  push:
+    tags: ["nexora-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Comprobar el número
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          version="${GITHUB_REF_NAME#nexora-v}"
+          crate=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$version" != "$crate" ]; then
+            echo "::error::La etiqueta ($version) no coincide con Cargo.toml ($crate)"
+            exit 1
+          fi
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publicar
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # crear la release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      # Las tres a la vez: nadie ve una versión a la que le falta su sistema.
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --title "Nexora IA ${GITHUB_REF_NAME#nexora-v}" --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

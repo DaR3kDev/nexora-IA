@@ -96,8 +96,8 @@ aparece un aviso en la barra lateral y en **Equipo y modelos → Nexora** con el
 ejecutable y se reinicia. Si algo falla se conserva la versión actual. Ajustes, modelos y
 tokens no se tocan.
 
-Para publicar una versión: sube `version` en `Cargo.toml`, crea la etiqueta
-`nexora-vX.Y.Z` con ese mismo número y súbela; el workflow compila Windows, macOS y Linux y
+Para publicar una versión: sube `version` en `Cargo.toml`, pasa `developer` a `main`, crea la etiqueta
+`nexora-vX.Y.Z` con ese mismo número y súbela. `release.yml` repite las pruebas, compila Windows, macOS y Linux y
 adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
@@ -384,3 +384,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
+
+Se trabaja en `developer`. Cada cambio en `developer` o `main`, y cada pull request, pasa por
+`.github/workflows/ci.yml`: formato, clippy y pruebas en los tres sistemas. Al subir a esas ramas deja
+también los ejecutables para probar en **Actions → la ejecución → Artifacts** (14 días). `tests/process.rs`
+ejecuta el trabajo completo; necesita FFmpeg y, si no está, se omite.

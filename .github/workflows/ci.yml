@@ -1,0 +1,88 @@
+# Comprobaciones de cada cambio. En developer y main deja además los ejecutables listos para
+# probar (pestaña Actions → la ejecución → Artifacts). Las versiones las publica release.yml.
+name: CI
+
+on:
+  push:
+    branches: [main, developer]
+  pull_request:
+    branches: [main, developer]
+  workflow_dispatch:
+  # release.yml pasa por aquí antes de publicar.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Una versión que se está publicando no se corta a medias.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    name: Formato
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo fmt --all --check
+
+  test:
+    name: Pruebas (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/prepare
+        with:
+          cache: test
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+        env:
+          # En Linux FFmpeg está instalado: la prueba del trabajo completo no se puede omitir.
+          NEXORA_E2E: ${{ runner.os == 'Linux' && '1' || '' }}
+
+  build:
+    name: Ejecutable (${{ matrix.os }})
+    # En un pull request bastan las pruebas.
+    if: github.event_name != 'pull_request'
+    needs: [format, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/prepare
+        with:
+          cache: release
+      - run: cargo build --release --locked
+      # Los nombres son los que busca el actualizador de la app (src/app/updater.rs).
+      - name: Nombre y suma SHA-256
+        shell: bash
+        run: |
+          os=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          arch=$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')
+          ext=""; if [ "$os" = "windows" ]; then ext=".exe"; fi
+          name="NexoraIA-$os-$arch$ext"
+          mkdir -p dist
+          cp "target/release/NexoraIA$ext" "dist/$name"
+          cd dist
+          if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          $sum "$name" > "$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexoraIA-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
