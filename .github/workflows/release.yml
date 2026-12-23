@@ -15,11 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: |
           version="${GITHUB_REF_NAME#nexora-v}"
           crate=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           if [ "$version" != "$crate" ]; then
             echo "::error::La etiqueta ($version) no coincide con Cargo.toml ($crate)"
+            exit 1
+          fi
+      - name: La versión sale de main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::La etiqueta apunta a un commit que no está en main"
             exit 1
           fi
 

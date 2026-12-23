@@ -1,0 +1,2 @@
+# Los scripts de sh fallan con finales de línea de Windows.
+.githooks/* text eol=lf
