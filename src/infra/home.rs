@@ -26,6 +26,10 @@ fn resolve() -> PathBuf {
     if let Some(home) = std::env::var_os("NEXORA_HOME") {
         return PathBuf::from(home);
     }
+    // The tests never touch the settings of who runs them.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("nexora-test-{}", std::process::id()));
+    }
     if let Some(exe) = process::exe_dir()
         && exe.join(".portable").exists()
     {

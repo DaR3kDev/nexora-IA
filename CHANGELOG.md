@@ -19,11 +19,12 @@ Primera versión publicada de Nexora IA para Windows, macOS (Apple Silicon) y Li
 ### Editar y publicar
 
 - Editor con recorte, textos, música y logo; con deshacer (Ctrl+Z) y rehacer (Ctrl+Y).
-- Directos de Kick: trae un directo por su enlace o sigue a un streamer.
+- Directos de Kick: trae un directo por su enlace o sigue a un streamer, cada uno con su cámara.
 - Publica en YouTube, TikTok, Instagram y X con tus propias claves. Nada se publica sin que pulses el botón.
 
 ### Equipo y modelos
 
+- Instalador para cada sistema, sin permisos de administrador.
 - Instala lo que falta con un botón y elige los modelos según tu equipo.
 - Las descargas de los modelos de voz siguen donde se cortaron.
 - La app avisa cuando hay una versión nueva y se actualiza sola.

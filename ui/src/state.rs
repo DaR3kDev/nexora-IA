@@ -144,6 +144,8 @@ pub enum Action {
     KickCancel,
     KickFollow(String),
     KickUnfollow(String),
+    /// Keeps the camera of "Crear clips" for this channel, or forgets the kept one.
+    KickCamera(String),
     /// An option of the automatic clips changed (already applied to the state).
     KickAutoChanged,
     /// Look for new streams now.

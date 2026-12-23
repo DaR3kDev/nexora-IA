@@ -1,0 +1,28 @@
+# Una vez por semana: ¿siguen igual las páginas de las que depende la app? No bloquea ningún
+# cambio; si falla, GitHub avisa por correo. Solo corre desde main, que es donde GitHub mira el horario.
+name: Servicios de internet
+
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Ollama, precios y skills
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/prepare
+        with:
+          cache: test
+      - run: >-
+          cargo test -p nexora-ia --bins --locked -- --ignored
+          the_real_pages_can_be_read the_default_models_are_listed real_github

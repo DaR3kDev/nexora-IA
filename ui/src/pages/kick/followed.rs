@@ -37,9 +37,10 @@ impl MainWindow {
                 })
             }
         };
+        let split = self.state.studio.layout_index == 3;
         let hours = KICK_HOURS.map(|(name, _)| name);
         let streamers = k.streamers.iter().enumerate().map(|(i, s)| {
-            let (channel, opened) = (s.channel.clone(), s.channel.clone());
+            let [channel, opened, filmed] = [(); 3].map(|_| s.channel.clone());
             let c = k.channels.get(&s.channel);
             let about = match c.and_then(|c| c.live) {
                 Some(people) => badge(
@@ -72,6 +73,22 @@ impl MainWindow {
                     .child(name(c, &s.channel).text_sm())
                     .child(about),
             )
+            // Only the split format cuts the camera.
+            .when(split || s.camera, |d| {
+                d.child(quiet_button(
+                    ElementId::NamedInteger("kick-camera".into(), i as u64),
+                    if s.camera {
+                        "Olvidar cámara"
+                    } else {
+                        "Guardar cámara"
+                    },
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dispatch(Action::KickCamera(filmed.clone()));
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(quiet_button(
                 ElementId::NamedInteger("unfollow".into(), i as u64),
                 "Quitar",
@@ -131,6 +148,11 @@ impl MainWindow {
                     })
                     .children(streamers),
             )
+            .when(split && !k.streamers.is_empty(), |d| {
+                d.child(caption(
+                    "«Guardar cámara» recuerda para ese streamer la que tienes marcada en Crear clips.",
+                ))
+            })
             .child(checkbox(
                 "kick-auto",
                 "Sacar clips de cada directo nuevo",

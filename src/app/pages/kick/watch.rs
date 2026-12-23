@@ -19,6 +19,7 @@ use crate::app::session::{Shared, UiMutexExt};
 use crate::app::settings::{self, KickSettings, Streamer};
 use crate::infra::process::{check, is_cancelled};
 use crate::infra::{awake, diagnostics, notify};
+use crate::video::clip::editor::Camera;
 use crate::video::kick::{self, Link, Recording};
 
 const EVERY: Duration = Duration::from_secs(10 * 60);
@@ -58,6 +59,7 @@ fn show(settings: &KickSettings, ui: &Ui) {
             .into_iter()
             .map(|s| KickStreamer {
                 last: kick::local_day(&s.last).map(short).unwrap_or_default(),
+                camera: s.camera.is_some(),
                 channel: s.channel,
             })
             .collect();
@@ -70,6 +72,14 @@ fn show(settings: &KickSettings, ui: &Ui) {
 
 fn say(ui: &Ui, text: String) {
     ui.update(move |st| st.kick.auto_status = text);
+}
+
+/// The one kept for this streamer.
+fn camera(settings: &KickSettings, channel: &str) -> Option<Camera> {
+    let streamer = settings.streamers.iter().find(|s| s.channel == channel)?;
+    streamer
+        .camera
+        .map(|(index, drawn)| Camera::new(index, drawn))
 }
 
 /// Always the same file for a stream: if it is there, it was downloaded whole before the
@@ -141,6 +151,7 @@ fn process(session: &Shared, ui: &Ui, recording: &Recording, cancel: &AtomicBool
             let job = Background {
                 video: video.clone(),
                 output_dir: output_dir.clone(),
+                camera: camera(&session.guard().settings.kick, channel),
                 done: done.clone(),
             };
             match studio::launch(session, ui, Some(job)) {
@@ -315,7 +326,11 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                         let toast = Toast::done(format!("Ahora sigues a {channel}"));
                         change(&session, ui, |k| {
                             if k.streamers.iter().all(|s| s.channel != channel) {
-                                k.streamers.push(Streamer { channel, last });
+                                k.streamers.push(Streamer {
+                                    channel,
+                                    last,
+                                    camera: None,
+                                });
                             }
                         });
                         ui.update(move |st| st.toast(toast));
@@ -326,6 +341,17 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
             Action::KickUnfollow(channel) => {
                 change(&session, ui, |k| {
                     k.streamers.retain(|s| &s.channel != channel);
+                });
+            }
+            Action::KickCamera(channel) => {
+                let now = {
+                    let s = session.guard();
+                    (s.settings.camera_preset, s.settings.camera_box)
+                };
+                change(&session, ui, |k| {
+                    for s in k.streamers.iter_mut().filter(|s| &s.channel == channel) {
+                        s.camera = if s.camera.is_some() { None } else { Some(now) };
+                    }
                 });
             }
             Action::KickAutoChanged => {
@@ -369,6 +395,7 @@ fn only_later_streams_are_new() {
         let streamer = Streamer {
             channel: "canal".into(),
             last: last.into(),
+            camera: None,
         };
         fresh(&streamer, list())
             .iter()
@@ -378,4 +405,19 @@ fn only_later_streams_are_new() {
     assert_eq!(days("2026-12-03 10:00:00"), ["04", "05"]);
     assert_eq!(days("2026-12-05 10:00:00"), [""; 0]);
     assert_eq!(days(""), ["03", "04", "05"], "only the latest three");
+}
+
+#[test]
+fn each_streamer_can_have_a_camera() {
+    // Settings of a version without cameras.
+    let old = r#"{"streamers":[{"channel":"a","last":""},{"channel":"b","last":""}]}"#;
+    let mut settings: KickSettings = serde_json::from_str(old).unwrap();
+    assert!(camera(&settings, "a").is_none());
+
+    settings.streamers[0].camera = Some((2, Default::default()));
+    let text = serde_json::to_string(&settings).unwrap();
+    let settings: KickSettings = serde_json::from_str(&text).unwrap();
+    assert!(matches!(camera(&settings, "a"), Some(Camera::Preset(2))));
+    assert!(camera(&settings, "b").is_none());
+    assert!(camera(&settings, "c").is_none());
 }
