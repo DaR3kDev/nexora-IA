@@ -1,0 +1,26 @@
+name: Preparar el equipo
+description: Dependencias del sistema, Rust y lo ya compilado.
+inputs:
+  cache:
+    description: Nombre de la caché; las pruebas y el ejecutable final no comparten nada.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Dependencias de gpui y FFmpeg (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+          libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libzstd-dev libasound2-dev ffmpeg
+    - name: Toolchain (rust-toolchain.toml)
+      shell: bash
+      run: rustup show
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          target
+        key: ${{ runner.os }}-${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        restore-keys: ${{ runner.os }}-${{ inputs.cache }}-

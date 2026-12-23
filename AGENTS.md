@@ -55,6 +55,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Poca RAM: Whisper y la IA nunca cargados a la vez; nada de leer videos enteros en memoria.
 - Nada se publica en una red sin que el usuario pulse el botón; el asistente no tiene esa herramienta.
 - Tokens solo en el almacén seguro del sistema (`infra/secrets.rs`); nunca en ajustes ni registros.
+- Se trabaja en la rama `developer`; `main` recibe lo que ya está probado.
 - Antes de subir cambios: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`
   y `cargo test --workspace`.
 - No subir modelos, videos, claves ni la carpeta `target/`.
