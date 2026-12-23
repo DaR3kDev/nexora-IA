@@ -19,7 +19,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
     Ollama) y `onboarding`.
   - `ai/`: `whisper` (con sus modelos y Vulkan), `llm`, `moments` (con las notas y los gustos),
     `providers` (con precios y registro de uso) y `skills`.
-  - `video/`: `media` (FFmpeg), `clip/` (corte, edición, reproductor, receta e historial),
+  - `video/`: `media` (FFmpeg), `clip/` (corte, edición, búsqueda de la cámara, reproductor, receta e historial),
     `audio/` (volumen y micrófono), `subtitles`, `kick` y `pipeline` (el trabajo completo).
   - `social/` (publicar en redes), `system/` (hardware y perfil) e `infra/` (carpeta de datos, registro,
     archivos, procesos, tokens).
@@ -57,7 +57,8 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
   `diagnostics::write`.
 
 - `packaging/`: los instaladores de cada sistema, que arma el CI. Instalan para el usuario, sin administrador, para que
-  el actualizador pueda reemplazar el ejecutable.
+  el actualizador pueda reemplazar el ejecutable. `firmar.sh` firma cada versión publicada; la clave privada nunca se
+  sube al repositorio ni a GitHub.
 
 ## Reglas
 

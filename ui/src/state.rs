@@ -73,6 +73,8 @@ pub enum Action {
     ClearVideos,
     /// `None` = back to the default folder.
     SetOutput(Option<PathBuf>),
+    /// Look for the camera in the first video.
+    FindCamera,
     /// Layout, camera, duration or montage changed (already applied to the state).
     OptionsChanged,
     Start,

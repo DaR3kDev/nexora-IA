@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nexora_ui::{
-    Action, AppState, Bindings, ClipResult, DURATION_SECS, LineKind, LookOf, Place, TextLook,
-    Toast, Ui, VideoItem, WindowSize,
+    Action, AppState, Bindings, CAMERA_DRAWN, ClipResult, DURATION_SECS, LineKind, LookOf, Place,
+    TextLook, Toast, Ui, VideoItem, WindowSize,
 };
 
 use crate::ai::moments::rating::Keep;
@@ -25,6 +25,7 @@ use crate::app::{fonts, notice};
 use crate::infra::home;
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, notify, process};
+use crate::video::clip::camera;
 use crate::video::clip::editor::{Camera, Layout};
 use crate::video::clip::quality::Quality;
 use crate::video::pipeline::{self, Event, Job, Proposal};
@@ -206,6 +207,40 @@ pub fn apply_options(session: &Shared, ui: &Ui, o: Options) -> u32 {
     secs
 }
 
+/// Looks for the camera in the first video and leaves it marked, to be corrected by hand.
+fn find_camera(session: &Shared, ui: &Ui) {
+    let Some(video) = session.guard().videos.first().cloned() else {
+        return;
+    };
+    ui.update(|st| st.studio.finding_camera = true);
+    let (session, ui) = (session.clone(), ui.clone());
+    thread::spawn(move || {
+        let found = camera::find(&video);
+        if let Ok(Some(place)) = &found {
+            let mut s = session.guard();
+            s.settings.camera_preset = CAMERA_DRAWN;
+            s.settings.camera_box = *place;
+            save(&s.settings);
+        }
+        ui.update(move |st| {
+            st.studio.finding_camera = false;
+            let toast = match found {
+                Ok(Some(place)) => {
+                    st.studio.camera_index = CAMERA_DRAWN;
+                    st.studio.camera_box = place.into();
+                    Toast::done("Cámara encontrada")
+                        .text("Si no quedó bien, arrastra sobre la imagen para corregirla")
+                }
+                Ok(None) => Toast::need("No se encontró la cámara")
+                    .text("Elige una esquina o márcala tú con «Marcarla…»"),
+                Err(e) => notice::failed("No se pudo buscar la cámara", &e),
+            };
+            st.toast(toast);
+        });
+        samples::refresh(&session, &ui);
+    });
+}
+
 pub fn cancel(session: &Shared, ui: &Ui) {
     session.guard().cancel.store(true, Ordering::Relaxed);
     ui.update(|st| st.studio.status = "Cancelando…".into());
@@ -263,6 +298,11 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
                 save(&s.settings);
                 drop(s);
                 samples::refresh(&session, ui);
+            }
+            Action::FindCamera => {
+                if !state.studio.finding_camera {
+                    find_camera(&session, ui);
+                }
             }
             Action::AddFont(path, LookOf::Clips) => {
                 let session = session.clone();

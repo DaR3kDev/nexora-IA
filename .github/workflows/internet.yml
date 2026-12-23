@@ -15,7 +15,7 @@ env:
 
 jobs:
   check:
-    name: Ollama, precios y skills
+    name: Ollama, precios, skills y Kick
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -26,3 +26,8 @@ jobs:
       - run: >-
           cargo test -p nexora-ia --bins --locked -- --ignored
           the_real_pages_can_be_read the_default_models_are_listed real_github
+      # Aparte: Kick a veces no responde a los servidores de GitHub.
+      - if: always()
+        run: cargo test -p nexora-ia --bins --locked -- --ignored kick_answers
+        env:
+          NEXORA_KICK: westcol
