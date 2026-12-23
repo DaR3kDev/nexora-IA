@@ -565,6 +565,16 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
+    /// Uses the network: `NEXORA_KICK=canal cargo test kick_answers -- --ignored`.
+    #[test]
+    #[ignore = "needs internet"]
+    fn kick_answers() {
+        let list = recordings(&std::env::var("NEXORA_KICK").unwrap()).unwrap();
+        let recording = list.first().expect("a channel with streams");
+        assert!(!recording.id.is_empty() && !recording.started.is_empty());
+        assert!(!qualities(&recording.id).unwrap().is_empty());
+    }
+
     /// Uses the network: `NEXORA_KICK=canal cargo test kick -- --ignored`.
     #[test]
     #[ignore]

@@ -189,6 +189,8 @@ pub struct StudioState {
     pub camera_index: usize,
     /// Where it is, if the user drew it.
     pub camera_box: CameraBox,
+    /// The camera is being looked for.
+    pub finding_camera: bool,
     pub quality_index: usize,
     pub duration_index: usize,
     pub count_index: usize,
@@ -227,6 +229,7 @@ impl Default for StudioState {
             layout_index: 0,
             camera_index: 1,
             camera_box: CameraBox::default(),
+            finding_camera: false,
             quality_index: 0,
             duration_index: 3,
             count_index: 0,

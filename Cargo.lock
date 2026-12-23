@@ -3771,6 +3771,7 @@ name = "nexora-ia"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "embed-resource",
  "flate2",

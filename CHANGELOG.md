@@ -13,7 +13,7 @@ Primera versión publicada de Nexora IA para Windows, macOS (Apple Silicon) y Li
 
 - La IA de tu equipo escucha tus videos, elige los mejores momentos y los corta.
 - Formatos original, horizontal, vertical y dividido (cámara arriba y juego abajo).
-- Marca dónde está tu cámara dibujándola sobre el video.
+- Encuentra sola dónde está tu cámara; si no acierta, la marcas dibujándola sobre el video.
 - Subtítulos con varios diseños, y la opción de elegir los momentos antes de cortar.
 
 ### Editar y publicar
@@ -27,4 +27,4 @@ Primera versión publicada de Nexora IA para Windows, macOS (Apple Silicon) y Li
 - Instalador para cada sistema, sin permisos de administrador.
 - Instala lo que falta con un botón y elige los modelos según tu equipo.
 - Las descargas de los modelos de voz siguen donde se cortaron.
-- La app avisa cuando hay una versión nueva y se actualiza sola.
+- La app avisa cuando hay una versión nueva y se actualiza sola, y solo acepta las que llevan la firma de Nexora.
