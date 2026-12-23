@@ -176,6 +176,7 @@ pub fn run(
                             end,
                             layout: layout_index,
                             camera,
+                            camera_box: layout.camera(),
                             quality: job.quality.to_index(),
                             subtitles: job.subtitles,
                             look: Look::from(&job.look),

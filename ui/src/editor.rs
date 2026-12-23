@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, ImageSource, IntoElement,
@@ -10,11 +10,12 @@ use gpui::{
     div, img, prelude::*, px, relative, rgb,
 };
 
+use crate::camera::camera_picker;
 use crate::icons::icon;
 use crate::layout::Side;
 use crate::state::{
-    Action, CAMERA_POSITIONS, CueItem, EditorState, LAYOUTS, PICTURE_PLACES, PreviewFrame,
-    QUALITIES, QUALITY_HINT, TEXT_POSITIONS, TEXT_SIZES,
+    Action, CAMERA_DRAWN, CAMERA_POSITIONS, CueItem, EditorState, LAYOUTS, PICTURE_PLACES,
+    PreviewFrame, QUALITIES, QUALITY_HINT, TEXT_POSITIONS, TEXT_SIZES,
 };
 use crate::text_look::LookOf;
 use crate::theme;
@@ -22,7 +23,7 @@ use crate::widgets::{
     block, button, button_with_key, caption, checkbox, cut_marks, danger_button, divided, pane,
     section, segmented, slider, small_button,
 };
-use crate::window::{MainWindow, OPEN_KEY};
+use crate::window::{MainWindow, OPEN_KEY, Tab};
 
 /// The loudest a volume bar goes.
 const MAX_VOLUME: f32 = 1.5;
@@ -93,10 +94,27 @@ fn labelled(label: &'static str, value: String) -> impl IntoElement {
 
 impl MainWindow {
     /// Changes the clip being edited and refreshes the preview.
-    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut EditorState)) {
-        change(&mut self.state.editor);
+    pub(crate) fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut EditorState)) {
+        let editor = &mut self.state.editor;
+        let before = editor.decided();
+        change(editor);
+        if editor.decided() != before {
+            editor.undo.changed(before, Instant::now());
+        }
         self.dispatch(Action::EditorChanged);
         cx.notify();
+    }
+
+    /// Ctrl+Z and Ctrl+Y on the editor.
+    pub(crate) fn step_edit(&mut self, back: bool, cx: &mut Context<Self>) {
+        let editor = &self.state.editor;
+        if self.tab != Tab::Edit || !editor.open || editor.loading {
+            return;
+        }
+        if self.state.editor.step(back) {
+            self.dispatch(Action::EditorChanged);
+            cx.notify();
+        }
     }
 
     fn pick_file(&mut self, what: Pick, cx: &mut Context<Self>) {
@@ -170,6 +188,7 @@ impl MainWindow {
 
     fn add_cue(&mut self, cx: &mut Context<Self>) {
         let editor = &mut self.state.editor;
+        let before = editor.decided();
         let last = (editor.end - 0.5).max(editor.start);
         let start = (editor.start + editor.position).min(last);
         let index = editor.cues.partition_point(|c| c.start <= start);
@@ -183,6 +202,8 @@ impl MainWindow {
             },
         );
         editor.cues_edited = true;
+        editor.undo.pause();
+        editor.undo.changed(before, Instant::now());
         self.select_cue(index, cx);
     }
 
@@ -255,6 +276,20 @@ impl MainWindow {
                     .font_weight(FontWeight::MEDIUM)
                     .child(e.title.clone()),
             )
+            .child(button(
+                "undo",
+                "Deshacer",
+                false,
+                e.undo.can_undo() && !e.loading,
+                cx.listener(|this, _, _, cx| this.step_edit(true, cx)),
+            ))
+            .child(button(
+                "redo",
+                "Rehacer",
+                false,
+                e.undo.can_redo() && !e.loading,
+                cx.listener(|this, _, _, cx| this.step_edit(false, cx)),
+            ))
             .child(button(
                 "open-other",
                 "Abrir otro video",
@@ -582,6 +617,21 @@ impl MainWindow {
                         true,
                         set(view, |e, i| e.camera_index = i),
                     ))
+            })
+            .when(e.layout_index == 3 && e.camera_index == CAMERA_DRAWN, |d| {
+                d.child(camera_picker(
+                    "edit-camera-place",
+                    e.whole.as_ref(),
+                    e.camera_box,
+                    true,
+                    view,
+                    |this, place, cx| {
+                        this.edit(cx, |e| {
+                            e.playing = false;
+                            e.camera_box = place;
+                        })
+                    },
+                ))
             })
             .child(caption("Calidad al guardar"))
             .child(segmented(

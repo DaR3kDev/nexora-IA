@@ -113,7 +113,10 @@ impl AppTools {
         out.push_str(&format!(
             "Opciones: formato {}, cámara {}, clips de hasta {} s, montaje {}, subtítulos {}, carpeta de salida {}\n",
             LAYOUT_NAMES[st.layout.min(3)],
-            st.camera_preset + 1,
+            match st.camera_preset {
+                corner @ 0..=3 => (corner + 1).to_string(),
+                _ => "dibujada por el usuario".into(),
+            },
             st.max_clip_secs,
             if st.montage { "sí" } else { "no" },
             if st.subtitles { "sí" } else { "no" },

@@ -235,6 +235,7 @@ mod tests {
             end: 40.0,
             layout: 0,
             camera: 0,
+            camera_box: Default::default(),
             quality: 0,
             subtitles: false,
             look: Default::default(),

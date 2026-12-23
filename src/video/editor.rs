@@ -9,14 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
-use serde::Serialize;
+use nexora_ui::CameraBox;
+use serde::{Deserialize, Serialize};
 
 use crate::infra::process::{command, is_cancelled, run};
 use crate::video::media::{self, encoder::EncoderConfig};
 use crate::video::subtitles::look;
 
 /// Fractions of the source frame (0.0-1.0).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -30,6 +31,69 @@ impl Rect {
             "crop=iw*{:.3}:ih*{:.3}:iw*{:.3}:ih*{:.3}",
             self.w, self.h, self.x, self.y
         )
+    }
+}
+
+/// The camera as the user sees it, never so small or so far out that FFmpeg cannot cut it.
+impl From<CameraBox> for Rect {
+    fn from(b: CameraBox) -> Self {
+        let b = b.inside();
+        Self {
+            x: b.x.into(),
+            y: b.y.into(),
+            w: b.w.into(),
+            h: b.h.into(),
+        }
+    }
+}
+
+impl From<Rect> for CameraBox {
+    fn from(r: Rect) -> Self {
+        Self {
+            x: r.x as f32,
+            y: r.y as f32,
+            w: r.w as f32,
+            h: r.h as f32,
+        }
+        .inside()
+    }
+}
+
+impl Default for Rect {
+    fn default() -> Self {
+        CameraBox::default().into()
+    }
+}
+
+/// Where the camera is: one of [`CAMERA_PRESETS`], or the one drawn by the user.
+#[derive(Debug, Clone, Copy)]
+pub enum Camera {
+    Preset(usize),
+    Drawn(Rect),
+}
+
+impl From<usize> for Camera {
+    fn from(preset: usize) -> Self {
+        Self::Preset(preset)
+    }
+}
+
+impl Camera {
+    /// From the position in the options, whose last one is the drawn one.
+    pub fn new(index: usize, drawn: impl Into<Rect>) -> Self {
+        if index < CAMERA_PRESETS.len() {
+            Self::Preset(index)
+        } else {
+            Self::Drawn(drawn.into())
+        }
+    }
+
+    fn rect(self) -> Rect {
+        match self {
+            Self::Preset(i) => CAMERA_PRESETS[i.min(CAMERA_PRESETS.len() - 1)].1,
+            // The settings are a file that anyone can change.
+            Self::Drawn(rect) => CameraBox::from(rect).into(),
+        }
     }
 }
 
@@ -95,19 +159,19 @@ pub enum Layout {
 
 impl Layout {
     /// From the UI/settings index (0 Original, 1 Landscape, 2 Vertical, 3 Split).
-    pub fn from_index(index: usize, camera_preset: usize) -> Self {
+    pub fn from_index(index: usize, camera: impl Into<Camera>) -> Self {
         match index {
             1 => Self::Landscape,
             2 => Self::Vertical,
             3 => Self::Split {
-                camera: CAMERA_PRESETS[camera_preset.min(3)].1,
+                camera: camera.into().rect(),
                 game: DEFAULT_GAME,
             },
             _ => Self::Original,
         }
     }
 
-    /// The `(index, camera_preset)` that [`Layout::from_index`] takes.
+    /// Its position and that of the camera in the options.
     pub fn to_index(self) -> (usize, usize) {
         match self {
             Self::Original => (0, 1),
@@ -118,8 +182,16 @@ impl Layout {
                 CAMERA_PRESETS
                     .iter()
                     .position(|(_, rect)| *rect == camera)
-                    .unwrap_or(1),
+                    .unwrap_or(CAMERA_PRESETS.len()),
             ),
+        }
+    }
+
+    /// The camera of a split video.
+    pub fn camera(self) -> Rect {
+        match self {
+            Self::Split { camera, .. } => camera,
+            _ => Rect::default(),
         }
     }
 
@@ -381,6 +453,33 @@ mod tests {
             )
         );
         assert!(args[1].ends_with("vstack=inputs=2,format=yuv420p[vout]"));
+    }
+
+    #[test]
+    fn a_drawn_camera_survives_the_options_and_bad_numbers() {
+        let drawn = Rect {
+            x: 0.4,
+            y: 0.3,
+            w: 0.2,
+            h: 0.4,
+        };
+        let layout = Layout::from_index(3, Camera::new(4, drawn));
+        assert_eq!(layout.to_index(), (3, 4));
+        let again = Layout::from_index(3, Camera::new(4, layout.camera()));
+        assert_eq!(again, layout);
+        assert_eq!(
+            Layout::from_index(3, Camera::new(2, drawn)).to_index(),
+            (3, 2)
+        );
+        let bad = Rect {
+            x: 3.0,
+            y: -1.0,
+            w: 0.0,
+            h: 9.0,
+        };
+        let Rect { x, y, w, h } = Layout::from_index(3, Camera::Drawn(bad)).camera();
+        assert!(w > 0.0 && h > 0.0 && x >= 0.0 && y >= 0.0);
+        assert!(x + w <= 1.0001 && y + h <= 1.0001);
     }
 
     #[test]

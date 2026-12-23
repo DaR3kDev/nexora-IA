@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::camera::CameraBox;
 use crate::download::Download;
 use crate::picture::Picture;
 use crate::text_look::{LookOf, TextLook};
+use crate::undo::Undo;
 use crate::work::Work;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +15,15 @@ pub const LAYOUTS: [&str; 4] = ["Original", "Horizontal", "Vertical", "Dividido"
 /// Size of the finished video.
 pub const QUALITIES: [&str; 4] = ["Automática", "1080p", "2K", "4K"];
 pub const QUALITY_HINT: &str = "Automática usa toda la definición del video original. Una mayor pesa más, pero no añade detalle";
-pub const CAMERA_POSITIONS: [&str; 4] = ["Arriba izq.", "Arriba der.", "Abajo izq.", "Abajo der."];
+/// The last one is drawn by the user.
+pub const CAMERA_POSITIONS: [&str; 5] = [
+    "Arriba izq.",
+    "Arriba der.",
+    "Abajo izq.",
+    "Abajo der.",
+    "Marcarla…",
+];
+pub const CAMERA_DRAWN: usize = 4;
 /// How many clips of each video.
 pub const CLIP_COUNTS: [&str; 4] = ["Los mejores", "5", "10", "Todos"];
 pub const DURATIONS: [&str; 4] = ["15 s", "30 s", "60 s", "90 s"];
@@ -247,6 +257,8 @@ pub struct StudioState {
     pub samples: Vec<Sample>,
     pub layout_index: usize,
     pub camera_index: usize,
+    /// Where it is, if the user drew it.
+    pub camera_box: CameraBox,
     pub quality_index: usize,
     pub duration_index: usize,
     pub count_index: usize,
@@ -284,6 +296,7 @@ impl Default for StudioState {
             samples: Vec::new(),
             layout_index: 0,
             camera_index: 1,
+            camera_box: CameraBox::default(),
             quality_index: 0,
             duration_index: 3,
             count_index: 0,
@@ -343,6 +356,29 @@ impl std::fmt::Debug for PreviewFrame {
     }
 }
 
+/// What the user decides about the clip being edited, which is what can be undone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    start: f64,
+    end: f64,
+    layout_index: usize,
+    camera_index: usize,
+    camera_box: CameraBox,
+    quality_index: usize,
+    subtitles: bool,
+    cues: Vec<CueItem>,
+    cues_edited: bool,
+    text_size: usize,
+    text_position: usize,
+    look: TextLook,
+    voice: f32,
+    music: Option<PathBuf>,
+    music_volume: f32,
+    picture: Option<PathBuf>,
+    picture_place: usize,
+    picture_width: f32,
+}
+
 /// The clip open in "Editar video". The view changes it and sends
 /// [`Action::EditorChanged`]; the logic then refreshes the preview.
 #[derive(Debug, Clone)]
@@ -363,6 +399,8 @@ pub struct EditorState {
     pub frame: Option<PreviewFrame>,
     pub layout_index: usize,
     pub camera_index: usize,
+    /// Where it is, if the user drew it.
+    pub camera_box: CameraBox,
     pub quality_index: usize,
     pub subtitles: bool,
     pub cues: Vec<CueItem>,
@@ -384,6 +422,9 @@ pub struct EditorState {
     pub exporting: bool,
     pub exported: Option<PathBuf>,
     pub status: String,
+    /// The whole original video, to draw the camera on it.
+    pub whole: Option<Sample>,
+    pub undo: Undo<Edit>,
 }
 
 impl Default for EditorState {
@@ -400,6 +441,7 @@ impl Default for EditorState {
             frame: None,
             layout_index: 0,
             camera_index: 1,
+            camera_box: CameraBox::default(),
             quality_index: 0,
             subtitles: true,
             cues: Vec::new(),
@@ -417,6 +459,8 @@ impl Default for EditorState {
             exporting: false,
             exported: None,
             status: String::new(),
+            whole: None,
+            undo: Undo::default(),
         }
     }
 }
@@ -1127,4 +1171,95 @@ pub enum Action {
     CheckUpdate,
     /// Download the new version, replace the app and restart.
     InstallUpdate,
+}
+
+impl EditorState {
+    /// Its decisions as they are now.
+    pub(crate) fn decided(&self) -> Edit {
+        Edit {
+            start: self.start,
+            end: self.end,
+            layout_index: self.layout_index,
+            camera_index: self.camera_index,
+            camera_box: self.camera_box,
+            quality_index: self.quality_index,
+            subtitles: self.subtitles,
+            cues: self.cues.clone(),
+            cues_edited: self.cues_edited,
+            text_size: self.text_size,
+            text_position: self.text_position,
+            look: self.look.clone(),
+            voice: self.voice,
+            music: self.music.clone(),
+            music_volume: self.music_volume,
+            picture: self.picture.clone(),
+            picture_place: self.picture_place,
+            picture_width: self.picture_width,
+        }
+    }
+
+    /// Goes back to `edit`, stopped at the same place of the video if it is still there.
+    fn restore(&mut self, edit: Edit) {
+        let seen = self.start + self.position;
+        self.playing = false;
+        self.start = edit.start;
+        self.end = edit.end;
+        self.position = (seen - self.start).clamp(0.0, self.length());
+        self.layout_index = edit.layout_index;
+        self.camera_index = edit.camera_index;
+        self.camera_box = edit.camera_box;
+        self.quality_index = edit.quality_index;
+        self.subtitles = edit.subtitles;
+        if self.cues != edit.cues {
+            self.cues = edit.cues;
+            self.cues_version += 1;
+        }
+        self.cues_edited = edit.cues_edited;
+        self.text_size = edit.text_size;
+        self.text_position = edit.text_position;
+        self.look = edit.look;
+        self.voice = edit.voice;
+        self.music = edit.music;
+        self.music_volume = edit.music_volume;
+        self.picture = edit.picture;
+        self.picture_place = edit.picture_place;
+        self.picture_width = edit.picture_width;
+    }
+
+    /// Undoes the last change, or does it again. `false` if there is none.
+    pub(crate) fn step(&mut self, back: bool) -> bool {
+        let now = self.decided();
+        let edit = if back {
+            self.undo.undo(now)
+        } else {
+            self.undo.redo(now)
+        };
+        let found = edit.is_some();
+        if let Some(edit) = edit {
+            self.restore(edit);
+        }
+        found
+    }
+}
+
+#[test]
+fn an_edit_is_undone_and_done_again() {
+    let mut e = EditorState {
+        duration: 60.0,
+        end: 60.0,
+        position: 30.0,
+        ..Default::default()
+    };
+    let before = e.decided();
+    e.start = 20.0;
+    e.position = 0.0;
+    e.layout_index = 3;
+    e.undo.changed(before.clone(), std::time::Instant::now());
+    let after = e.decided();
+    assert!(e.step(true));
+    assert_eq!(e.decided(), before);
+    assert_eq!(e.position, 20.0, "still on the same picture");
+    assert!(!e.step(true));
+    assert!(e.step(false));
+    assert_eq!(e.decided(), after);
 }

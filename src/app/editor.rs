@@ -8,7 +8,7 @@ use std::thread;
 
 use anyhow::{Result, ensure};
 use nexora_ui::{
-    Action, Bindings, ClipResult, CueItem, EditorState, LookOf, PreviewFrame, Toast, Ui,
+    Action, Bindings, ClipResult, CueItem, EditorState, LookOf, PreviewFrame, Sample, Toast, Ui,
 };
 
 use crate::ai::whisper::Segment;
@@ -19,7 +19,7 @@ use crate::infra::fsx::TempDir;
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, home};
 use crate::video::compose::{Composition, Picture};
-use crate::video::editor::Layout;
+use crate::video::editor::{Camera, Layout};
 use crate::video::history::{self, Past};
 use crate::video::media::{self, encoder::EncoderConfig};
 use crate::video::player::{self, Player};
@@ -45,9 +45,12 @@ struct Opened {
     style: Style,
 }
 
+fn layout(e: &EditorState) -> Layout {
+    Layout::from_index(e.layout_index, Camera::new(e.camera_index, e.camera_box))
+}
+
 fn style(e: &EditorState, frame: (u32, u32)) -> Style {
-    let layout = Layout::from_index(e.layout_index, e.camera_index);
-    Style::new(layout, frame).following(e.look.follow)
+    Style::new(layout(e), frame).following(e.look.follow)
 }
 
 #[derive(Clone)]
@@ -80,7 +83,7 @@ fn composition(opened: &Opened, e: &EditorState, screen: (u32, u32)) -> Composit
         has_audio: opened.has_audio,
         start: e.start,
         end: e.end,
-        layout: Layout::from_index(e.layout_index, e.camera_index),
+        layout: layout(e),
         quality: Quality::from_index(e.quality_index),
         screen,
         cues: cues
@@ -111,6 +114,41 @@ fn name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The whole video, to draw where the camera is. Without it the corners remain.
+fn whole(source: &Path, duration: f64, frame: (u32, u32)) -> Option<Sample> {
+    let picture = Composition {
+        source: source.to_path_buf(),
+        frame,
+        has_audio: false,
+        start: 0.0,
+        end: duration,
+        layout: Layout::Original,
+        quality: Quality::Auto,
+        screen: (800, 520),
+        cues: Vec::new(),
+        text_size: 1,
+        text_position: 0,
+        look: Default::default(),
+        voice: 1.0,
+        music: None,
+        picture: None,
+    };
+    let f = player::still(&picture, duration * 0.35)
+        .inspect_err(|e| diagnostics::write(&format!("imagen del video entero: {e:#}")))
+        .ok()?;
+    let (width, height) = (f.width, f.height);
+    let picture = nexora_ui::Picture::new(PreviewFrame {
+        width,
+        height,
+        bgra: f.bgra,
+    })?;
+    Some(Sample {
+        picture,
+        width,
+        height,
+    })
+}
+
 /// Reads the video (and how the clip was made, if it was made here).
 fn read(path: &Path, look: &Look) -> Result<(Opened, EditorState)> {
     let file = std::path::absolute(path)?;
@@ -127,6 +165,7 @@ fn read(path: &Path, look: &Look) -> Result<(Opened, EditorState)> {
         end: duration,
         layout: 0,
         camera: 1,
+        camera_box: Default::default(),
         quality: 0,
         subtitles: true,
         look: look.clone(),
@@ -140,6 +179,8 @@ fn read(path: &Path, look: &Look) -> Result<(Opened, EditorState)> {
         end: recipe.end.clamp(0.0, duration),
         layout_index: recipe.layout,
         camera_index: recipe.camera,
+        camera_box: recipe.camera_box.into(),
+        whole: whole(&source, duration, frame),
         quality_index: recipe.quality,
         subtitles: recipe.subtitles,
         look: (&recipe.look).into(),

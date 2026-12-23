@@ -231,8 +231,7 @@ impl MainWindow {
                 self.dispatch(Action::OptionsChanged);
             }
             LookOf::Editor => {
-                change(&mut self.state.editor.look);
-                self.dispatch(Action::EditorChanged);
+                self.edit(cx, |e| change(&mut e.look));
             }
         }
         cx.notify();

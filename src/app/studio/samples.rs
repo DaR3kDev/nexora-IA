@@ -8,12 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use nexora_ui::{LAYOUTS, Picture, PreviewFrame, Sample, TextLook, Ui};
+use nexora_ui::{CameraBox, LAYOUTS, Picture, PreviewFrame, Sample, TextLook, Ui};
 
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::diagnostics;
 use crate::video::compose::Composition;
-use crate::video::editor::Layout;
+use crate::video::editor::{Camera, Layout};
 use crate::video::subtitles::Cue;
 use crate::video::{media, player};
 
@@ -23,7 +23,7 @@ const SCREEN: (u32, u32) = (800, 520);
 const MOMENT: f64 = 0.35;
 
 /// What the pictures on screen were made from: video, camera and subtitles, if any.
-type Key = (PathBuf, usize, Option<TextLook>);
+type Key = (PathBuf, (usize, CameraBox), Option<TextLook>);
 
 /// While a colour is being dragged only the last one matters.
 const CALM: Duration = Duration::from_millis(200);
@@ -69,7 +69,7 @@ fn make((video, camera, look): &Key, turn: u64, ui: &Ui) -> Result<()> {
         if TURN.load(Ordering::Relaxed) != turn {
             return Ok(());
         }
-        composition.layout = Layout::from_index(index, *camera);
+        composition.layout = Layout::from_index(index, Camera::new(camera.0, camera.1));
         let frame = player::still(&composition, 0.0)?;
         let (width, height) = (frame.width, frame.height);
         samples.extend(
@@ -100,7 +100,8 @@ pub fn refresh(session: &Shared, ui: &Ui) {
         let options = &s.settings;
         s.videos.first().map(|video| {
             let look = options.subtitles.then(|| (&options.look).into());
-            (video.clone(), options.camera_preset, look)
+            let camera = (options.camera_preset, options.camera_box.into());
+            (video.clone(), camera, look)
         })
     };
     {

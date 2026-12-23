@@ -22,7 +22,7 @@ use crate::app::{fonts, history, notice};
 use crate::infra::home::{self, Settings};
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, notify, process};
-use crate::video::editor::Layout;
+use crate::video::editor::{Camera, Layout};
 use crate::video::pipeline::{self, Event, Job, Proposal};
 use crate::video::quality::Quality;
 
@@ -49,7 +49,8 @@ pub fn initial_state(settings: &Settings) -> AppState {
             maximized,
         });
     state.studio.layout_index = settings.layout.min(3);
-    state.studio.camera_index = settings.camera_preset.min(3);
+    state.studio.camera_index = settings.camera_preset.min(4);
+    state.studio.camera_box = settings.camera_box.into();
     state.studio.quality_index = settings.quality.min(3);
     state.studio.duration_index = DURATION_SECS
         .iter()
@@ -247,6 +248,7 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
                 let mut s = session.guard();
                 s.settings.layout = state.studio.layout_index;
                 s.settings.camera_preset = state.studio.camera_index;
+                s.settings.camera_box = state.studio.camera_box.into();
                 s.settings.quality = state.studio.quality_index;
                 s.settings.max_clip_secs = DURATION_SECS[state.studio.duration_index.min(3)];
                 s.settings.clip_count = state.studio.count_index;
@@ -359,7 +361,10 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
                 Some(b) => Some(b.output_dir.clone()),
                 None => s.settings.output_dir.clone(),
             },
-            layout: Layout::from_index(s.settings.layout, s.settings.camera_preset),
+            layout: Layout::from_index(
+                s.settings.layout,
+                Camera::new(s.settings.camera_preset, s.settings.camera_box),
+            ),
             quality: Quality::from_index(s.settings.quality),
             montage: s.settings.montage,
             subtitles: s.settings.subtitles,

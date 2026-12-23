@@ -14,7 +14,7 @@ use crate::infra::home;
 use crate::system::hardware;
 use crate::system::installer;
 use crate::system::profile::Profile;
-use crate::video::editor::Layout;
+use crate::video::editor::{Camera, Layout, Rect};
 use crate::video::media::encoder;
 use crate::video::pipeline::{self, Event, Job};
 use crate::video::quality::Quality;
@@ -35,6 +35,7 @@ Opciones de --process:
   -o, --output CARPETA     Carpeta de salida (por defecto: <carpeta del video>/nexora_clips)
   --layout FORMATO         original | horizontal | vertical | split   (por defecto: original)
   --camera N               Posición de la cámara en split: 1 arriba-izq, 2 arriba-der, 3 abajo-izq, 4 abajo-der
+                           o X,Y,ANCHO,ALTO en % del video (por ejemplo 72,0,28,35)
   --quality CALIDAD        auto | 1080p | 2k | 4k   (por defecto: auto, la del video original)
   --max-clip SEGUNDOS      Duración máxima de cada clip, 5-90 (por defecto: 90)
   --clips CUÁNTOS          mejores | todos | un número por video (por defecto: mejores)
@@ -66,12 +67,52 @@ pub enum Command {
     Help,
 }
 
+/// "2" is a corner; "72,0,28,35", a place in hundredths of the video.
+fn parse_camera(text: &str) -> Result<Camera> {
+    const HELP: &str = "--camera debe ser 1-4 o X,Y,ANCHO,ALTO en % del video";
+    if let Ok(corner @ 1..=4) = text.parse::<usize>() {
+        return Ok(Camera::Preset(corner - 1));
+    }
+    let numbers: Vec<f64> = text
+        .split(',')
+        .map(|n| n.trim().parse().context(HELP))
+        .collect::<Result<_>>()?;
+    let [x, y, w, h] = numbers[..] else {
+        bail!(HELP)
+    };
+    let fits = |from: f64, size: f64| from >= 0.0 && size >= 5.0 && from + size <= 100.0;
+    ensure!(fits(x, w) && fits(y, h), "{HELP}, sin salirse de Ã©l");
+    Ok(Camera::Drawn(Rect {
+        x: x / 100.0,
+        y: y / 100.0,
+        w: w / 100.0,
+        h: h / 100.0,
+    }))
+}
+
+#[test]
+fn the_camera_is_a_corner_or_a_place() {
+    assert!(matches!(parse_camera("4"), Ok(Camera::Preset(3))));
+    assert!(matches!(parse_camera("72, 0,28,35"), Ok(Camera::Drawn(r)) if r.h == 0.35));
+    for bad in [
+        "0",
+        "5",
+        "1,2,3",
+        "80,0,28,35",
+        "0,0,1,50",
+        "a,b,c,d",
+        "NaN,0,20,20",
+    ] {
+        assert!(parse_camera(bad).is_err(), "{bad}");
+    }
+}
+
 pub fn parse_process(args: &[String]) -> Result<Command> {
     let settings = home::load_settings();
     let mut videos = Vec::new();
     let mut output = None;
     let mut layout = "original".to_string();
-    let mut camera = 2usize;
+    let mut camera = Camera::Preset(1);
     let mut quality = Quality::Auto;
     let mut max_clip = 90.0;
     let mut keep = Keep::Best;
@@ -97,7 +138,7 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
         match arg.as_str() {
             "-o" | "--output" => output = Some(PathBuf::from(value(arg)?)),
             "--layout" => layout = value(arg)?.to_lowercase(),
-            "--camera" => camera = value(arg)?.parse().context("--camera debe ser 1-4")?,
+            "--camera" => camera = parse_camera(&value(arg)?)?,
             "--quality" => {
                 quality = match value(arg)?.to_lowercase().as_str() {
                     "auto" => Quality::Auto,
@@ -155,7 +196,6 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
         !videos.is_empty(),
         "Indica al menos un video para --process"
     );
-    ensure!((1..=4).contains(&camera), "--camera debe ser 1-4");
     ensure!(
         (5.0..=90.0).contains(&max_clip),
         "--max-clip debe estar entre 5 y 90"
@@ -173,7 +213,7 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
     let job = Job {
         videos,
         output_dir: output,
-        layout: Layout::from_index(index, camera - 1),
+        layout: Layout::from_index(index, camera),
         quality,
         montage,
         subtitles,

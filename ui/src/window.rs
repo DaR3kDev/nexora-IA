@@ -202,6 +202,8 @@ pub struct MainWindow {
     pub(crate) preview: Option<Arc<RenderImage>>,
     /// Pixels it fills.
     pub(crate) preview_area: (u32, u32),
+    /// Where the camera began to be drawn.
+    pub(crate) camera_corner: Option<(f32, f32)>,
     pub(crate) skills_page: usize,
     /// Id of the skill whose text is in the fields.
     pub(crate) skill_loaded: Option<String>,
@@ -275,16 +277,18 @@ gpui::actions!(
         PreviousControl,
         OpenVideos,
         Generate,
-        CloseNotice
+        CloseNotice,
+        Undo,
+        Redo
     ]
 );
 
 /// Keys that work on any page.
-fn app_keys() -> [KeyBinding; 5] {
-    let (open, generate) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-enter")
+fn app_keys() -> [KeyBinding; 8] {
+    let (open, generate, undo, redo, again) = if cfg!(target_os = "macos") {
+        ("cmd-o", "cmd-enter", "cmd-z", "cmd-shift-z", "cmd-y")
     } else {
-        ("ctrl-o", "ctrl-enter")
+        ("ctrl-o", "ctrl-enter", "ctrl-z", "ctrl-shift-z", "ctrl-y")
     };
     [
         KeyBinding::new("tab", NextControl, None),
@@ -292,6 +296,9 @@ fn app_keys() -> [KeyBinding; 5] {
         KeyBinding::new(open, OpenVideos, None),
         KeyBinding::new(generate, Generate, None),
         KeyBinding::new("escape", CloseNotice, None),
+        KeyBinding::new(undo, Undo, None),
+        KeyBinding::new(redo, Redo, None),
+        KeyBinding::new(again, Redo, None),
     ]
 }
 
@@ -555,6 +562,18 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                         });
                     });
                     let view = cx.weak_entity();
+                    App::on_action(cx, {
+                        let view = view.clone();
+                        move |_: &Undo, cx| {
+                            let _ = view.update(cx, |this, cx| this.step_edit(true, cx));
+                        }
+                    });
+                    App::on_action(cx, {
+                        let view = view.clone();
+                        move |_: &Redo, cx| {
+                            let _ = view.update(cx, |this, cx| this.step_edit(false, cx));
+                        }
+                    });
                     App::on_action(cx, move |_: &CloseNotice, cx| {
                         let _ = view.update(cx, |this, cx| this.close_last_toast(cx));
                     });
@@ -761,6 +780,7 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                         work_tab: WorkTab::Steps,
                         onboarding_step: 0,
                         confirming: None,
+                        camera_corner: None,
                         entered: None,
                         toasts_held: false,
                         toasts_timed: 0,
@@ -802,7 +822,7 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
 
 #[test]
 fn every_page_has_a_shortcut() {
-    assert_eq!(app_keys().len(), 5);
+    assert_eq!(app_keys().len(), 8);
     // A key that gpui cannot read stops the app as it starts.
     assert_eq!(page_keys().len(), Tab::ALL.len());
 }
