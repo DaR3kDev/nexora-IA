@@ -15,9 +15,11 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 
-use ai::{assistant, providers};
+use ai::{assistant, providers, usage};
 use app::session::Session;
-use app::{cli, editor, kick, onboarding, setup, skills, social as networks, studio, updater};
+use app::{
+    cli, editor, kick, library, onboarding, setup, skills, social as networks, studio, updater,
+};
 use infra::{diagnostics, home, instance, notify};
 
 #[allow(clippy::large_enum_variant)] // built once at start-up
@@ -84,7 +86,7 @@ fn window() {
         env!("CARGO_PKG_VERSION"),
         " iniciada"
     ));
-    let settings = home::load_settings();
+    let (settings, damaged) = home::load_settings_or_copy();
     let initial = studio::initial_state(&settings);
     let session = Arc::new(Mutex::new(Session {
         settings,
@@ -92,10 +94,22 @@ fn window() {
     }));
 
     nexora_ui::run(initial, move |bindings, ui| {
+        if let Some(copy) = damaged {
+            let text = format!(
+                "Se recuperó lo que se pudo. El archivo anterior está en {}",
+                copy.display()
+            );
+            let toast = nexora_ui::Toast::info("Revisa tus ajustes: el archivo estaba dañado");
+            ui.update(move |st| st.toast(toast.text(text)));
+        }
+        app::window::bind(bindings, session.clone());
         onboarding::bind(bindings, session.clone());
         studio::bind(bindings, session.clone());
+        app::history::bind(bindings, session.clone());
         editor::bind(bindings, session.clone(), ui);
         providers::bind(bindings, session.clone(), ui);
+        usage::bind(bindings, session.clone(), ui);
+        library::bind(bindings, session.clone());
         skills::bind(bindings, session.clone(), ui);
         kick::bind(bindings, session.clone(), ui);
         networks::bind(bindings, session.clone(), ui);

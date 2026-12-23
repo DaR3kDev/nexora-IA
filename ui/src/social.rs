@@ -1,18 +1,22 @@
 //! "Redes" page: publish a video on the linked networks, and link the accounts.
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, ElementId, FontWeight, IntoElement, ParentElement,
-    PathPromptOptions, Styled, div, prelude::*, px, rgb,
+    AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight, IntoElement, ObjectFit,
+    ParentElement, PathPromptOptions, Styled, StyledImage, div, prelude::*, px, rems, rgb,
 };
 
-use crate::state::{Action, PRIVACY, PostState};
+use crate::icons::icon;
+use crate::layout::{Side, column};
+use crate::state::{Action, PRIVACY, PostState, Toast};
 use crate::theme::{self, Tone};
 use crate::widgets::{
-    badge, button, caption, card, checkbox, danger_button, progress_bar, section, segmented,
+    badge, button, caption, checkbox, cut_marks, danger_button, field, heading, list_row, pane,
+    progress_bar, quiet_button, section, segmented,
 };
 use crate::window::MainWindow;
 
-const PAGES: [&str; 2] = ["Publicar", "Cuentas"];
+/// Share of the page for the networks.
+const SIDE: f32 = 0.42;
 
 impl MainWindow {
     fn pick_post_video(&mut self, cx: &mut Context<Self>) {
@@ -69,45 +73,105 @@ impl MainWindow {
             .map(|n| n.to_string_lossy().into_owned());
         let ready = s.video.is_some();
         let free = !s.busy && !s.publishing;
-        card()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                name.unwrap_or_else(|| "Elige el video que vas a publicar".into()),
-                            ),
-                    )
-                    .child(button(
-                        "post-video",
-                        if ready {
-                            "Cambiar video"
-                        } else {
-                            "Elegir video"
-                        },
-                        !ready,
-                        free,
-                        cx.listener(|this, _, _, cx| this.pick_post_video(cx)),
-                    )),
+        let wide = self.screen.main(SIDE) >= 860.;
+        let choose = || {
+            button(
+                "post-video",
+                if ready {
+                    "Cambiar video"
+                } else {
+                    "Elegir video"
+                },
+                !ready,
+                free,
+                cx.listener(|this, _, _, cx| this.pick_post_video(cx)),
             )
-            .child(caption("Título"))
-            .child(self.post_title.clone())
+        };
+        let shown = |d: Div| match &s.picture {
+            Some(picture) => d.child(picture.draw().size_full().object_fit(ObjectFit::Contain)),
+            None => d.child(icon("play").text_color(rgb(theme::FAINT))),
+        };
+        // The video as it will be seen, next to what is written about it.
+        let preview = wide.then(|| {
+            div()
+                .w(rems(18.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .relative()
+                        .h(rems(32.))
+                        .child(shown(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .rounded_lg()
+                                .bg(rgb(0x000000)),
+                        ))
+                        .children(cut_marks()),
+                )
+                .child(
+                    div().text_sm().truncate().child(
+                        name.clone()
+                            .unwrap_or_else(|| "Ningún video todavía".into()),
+                    ),
+                )
+                .child(choose())
+        });
+        let form = pane()
+            .when(!wide, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .when(ready, |d| {
+                            d.child(shown(
+                                div()
+                                    .size(rems(3.5))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .rounded_md()
+                                    .bg(rgb(0x000000)),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(
+                                    name.unwrap_or_else(|| {
+                                        "Elige el video que vas a publicar".into()
+                                    }),
+                                ),
+                        )
+                        .child(choose()),
+                )
+            })
+            .child(field("Título", self.post_title.clone()))
             .child(caption("Descripción y hashtags"))
-            .child(div().flex_1().min_h_0().child(self.post_text.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .when(wide, |d| d.max_h(rems(24.)))
+                    .child(self.post_text.clone()),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(button(
                         "write-post",
@@ -129,16 +193,28 @@ impl MainWindow {
                             let title = this.post_title.read(cx).text();
                             let text = this.post_text.read(cx).text();
                             let all = format!("{}\n\n{}", title.trim(), text.trim());
-                            cx.write_to_clipboard(ClipboardItem::new_string(all.trim().into()));
-                            this.state.social.failed = false;
-                            this.state.social.status = "Texto copiado.".into();
+                            // What was copied before is not replaced with nothing.
+                            this.state.toast(if all.trim().is_empty() {
+                                Toast::info("Todavía no hay texto que copiar")
+                            } else {
+                                cx.write_to_clipboard(ClipboardItem::new_string(all.trim().into()));
+                                Toast::done("Texto copiado")
+                            });
                             cx.notify();
                         }),
                     )),
             )
             .child(caption(
-                "X admite 280 caracteres: si no cabe, van el título y los hashtags.",
-            ))
+                "X admite 280 caracteres: si no cabe, van el título y los hashtags",
+            ));
+        if !wide {
+            return form.into_any_element();
+        }
+        column(1080.)
+            .flex_row()
+            .gap_8()
+            .children(preview)
+            .child(form.flex_1().min_w_0())
             .into_any_element()
     }
 
@@ -155,9 +231,8 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(theme::RAISED));
+                    .py_3()
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(theme::BORDER)));
                 let head = div().flex().items_center().gap_2();
                 let head = if linked {
                     let view = cx.entity();
@@ -177,7 +252,8 @@ impl MainWindow {
                     )))
                     .child(badge(item.account.clone().unwrap_or_default(), Tone::Ok))
                 } else {
-                    head.child(div().flex_1().text_sm().child(item.name))
+                    head.flex_wrap()
+                        .child(div().flex_1().min_w(px(80.)).text_sm().child(item.name))
                         .child(button(
                             ElementId::NamedInteger("post-link".into(), i as u64),
                             "Vincular",
@@ -186,14 +262,13 @@ impl MainWindow {
                             cx.listener(move |this, _, _, cx| {
                                 this.state.social.selected = i;
                                 this.social_page = 1;
+                                this.pane = 1;
                                 cx.notify();
                             }),
                         ))
-                        .child(button(
+                        .child(quiet_button(
                             ElementId::NamedInteger("post-web".into(), i as u64),
                             "Subir a mano",
-                            false,
-                            true,
                             cx.listener(move |this, _, _, cx| {
                                 this.dispatch(Action::OpenNetwork {
                                     index: i,
@@ -300,8 +375,13 @@ impl MainWindow {
         } else {
             button(
                 "publish",
+                // The button says what is still missing.
                 match count {
-                    0 => "Elige dónde publicar".to_string(),
+                    _ if s.items.iter().all(|i| i.account.is_none()) => {
+                        "Vincula una red para publicar".to_string()
+                    }
+                    _ if s.video.is_none() => "Elige un video para publicar".into(),
+                    0 => "Elige dónde publicar".into(),
                     1 => "Publicar en 1 red".into(),
                     n => format!("Publicar en {n} redes"),
                 },
@@ -318,32 +398,30 @@ impl MainWindow {
         };
         let networks = self.network_rows(cx);
         let results = self.post_results(cx);
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .gap_4()
-            .child(self.post_form(cx))
+        let where_to = pane()
+            .child(heading("Dónde publicar"))
             .child(
-                card()
-                    .flex_shrink_0()
-                    .w(px(400.))
-                    .h_full()
-                    .child(
-                        div()
-                            .id("post-networks")
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .overflow_y_scroll()
-                            .children(networks)
-                            .children(results),
-                    )
-                    .child(main),
+                div()
+                    .id("post-networks")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .children(networks)
+                    .children(results),
             )
-            .into_any_element()
+            .child(main)
+            .into_any_element();
+        let parts = [self.post_form(cx), where_to];
+        self.panes(
+            ["Video y texto", "Dónde publicar"],
+            parts,
+            Side::Second,
+            SIDE,
+            cx,
+        )
     }
 
     fn accounts_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -351,24 +429,14 @@ impl MainWindow {
         let index = s.selected;
         let list = s.items.iter().enumerate().map(|(i, item)| {
             let active = i == index;
-            div()
-                .id(ElementId::NamedInteger("network".into(), i as u64))
+            list_row(ElementId::NamedInteger("network".into(), i as u64), active)
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .border_1()
-                .cursor_pointer()
-                .bg(rgb(if active {
-                    theme::ACCENT_SOFT
-                } else {
-                    theme::PANEL
-                }))
-                .border_color(rgb(if active { theme::ACCENT } else { theme::BORDER }))
+                .h(px(44.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.social.selected = i;
+                    this.pane = 1;
                     cx.notify();
                 }))
                 .child(div().flex_1().text_sm().child(item.name))
@@ -388,8 +456,8 @@ impl MainWindow {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_color(rgb(theme::ACCENT_HOVER))
-                                .child(format!("{}.", n + 1)),
+                                .text_color(rgb(theme::FAINT))
+                                .child((n + 1).to_string()),
                         )
                         .child(div().flex_1().min_w_0().child(*step))
                 });
@@ -434,9 +502,7 @@ impl MainWindow {
                                 )),
                         );
                 }
-                d = d
-                    .child(caption(item.id_label))
-                    .child(self.social_id.clone());
+                d = d.child(field(item.id_label, self.social_id.clone()));
                 if !item.secret_label.is_empty() {
                     d = d
                         .child(caption(if item.secret_hint.is_empty() {
@@ -450,11 +516,9 @@ impl MainWindow {
                         .child(self.social_secret.clone());
                 }
                 if !item.token_label.is_empty() {
-                    d = d
-                        .child(caption(item.token_label))
-                        .child(self.social_token.clone());
+                    d = d.child(field(item.token_label, self.social_token.clone()));
                 }
-                let mut buttons = div().flex().gap_2().child(button(
+                let mut buttons = div().flex().flex_wrap().gap_2().child(button(
                     "link-account",
                     if item.account.is_some() {
                         "Vincular otra vez"
@@ -488,10 +552,16 @@ impl MainWindow {
                 if item.account.is_some() {
                     buttons = buttons.child(danger_button(
                         "unlink",
-                        "Desvincular",
+                        if self.confirming == Some(("unlink", index)) {
+                            "Sí, desvincular"
+                        } else {
+                            "Desvincular"
+                        },
                         !s.busy,
                         cx.listener(move |this, _, _, cx| {
-                            this.dispatch(Action::UnlinkAccount(index));
+                            if this.confirmed(("unlink", index)) {
+                                this.dispatch(Action::UnlinkAccount(index));
+                            }
                             cx.notify();
                         }),
                     ));
@@ -501,66 +571,49 @@ impl MainWindow {
                 ))
             }
         };
-        div()
+        let list = div()
             .id("accounts")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .flex()
-            .gap_4()
+            .flex_col()
+            .gap(px(2.))
             .overflow_y_scroll()
-            .child(
-                div()
-                    .w(px(280.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(list),
-            )
-            .child(div().flex_1().min_w_0().child(detail))
-            .into_any_element()
+            .children(list)
+            .into_any_element();
+        let detail = div()
+            .id("account")
+            .size_full()
+            .overflow_y_scroll()
+            .child(column(720.).child(detail))
+            .into_any_element();
+        self.panes(["Redes", "Vincular"], [list, detail], Side::First, 0.34, cx)
     }
 
     pub(crate) fn render_social(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.load_social(cx);
-        let s = &self.state.social;
-        let view = cx.entity();
+        let status = &self.state.social.status;
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(div().w(px(280.)).child(segmented(
-                        "social-page",
-                        &PAGES,
-                        self.social_page,
-                        true,
-                        move |page, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.social_page = page;
-                                cx.notify();
-                            })
-                        },
-                    )))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(rgb(if s.failed { theme::ERROR } else { theme::MUTED }))
-                            .child(s.status.clone()),
-                    ),
-            )
-            .child(if self.social_page == 0 {
+            .when(!status.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(self.screen.padding()))
+                        .py_3()
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .text_sm()
+                        .text_color(rgb(theme::MUTED))
+                        .child(status.clone()),
+                )
+            })
+            .child(div().flex_1().min_h_0().child(if self.social_page == 0 {
                 self.publish_page(cx)
             } else {
                 self.accounts_page(cx)
-            })
+            }))
             .into_any_element()
     }
 }

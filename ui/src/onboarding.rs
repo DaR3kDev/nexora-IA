@@ -3,12 +3,13 @@
 
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, IntoElement, ParentElement, SharedString, Styled,
-    div, prelude::*, px, rgb,
+    div, prelude::*, px, rgb, transparent_black,
 };
 
+use crate::download::download_row;
 use crate::state::Action;
 use crate::theme::{self, Tone};
-use crate::widgets::{badge, button, caption, card, dot, progress_bar};
+use crate::widgets::{Reachable, badge, button, caption, card, dot, mark};
 use crate::window::{MainWindow, Tab};
 
 const STEPS: usize = 3;
@@ -37,7 +38,7 @@ impl MainWindow {
         let dots = div().flex().gap_2().children((0..STEPS).map(|i| {
             div()
                 .h(px(6.))
-                .w(px(if i == step { 22. } else { 6. }))
+                .w(px(if i == step { 24. } else { 6. }))
                 .rounded_full()
                 .bg(rgb(if i <= step {
                     theme::ACCENT
@@ -47,15 +48,21 @@ impl MainWindow {
         }));
 
         div()
+            .id("guide")
             .size_full()
+            .overflow_y_scroll()
             .flex()
-            .justify_center()
+            .flex_col()
             .items_center()
             .bg(rgb(theme::BACKGROUND))
             .text_color(rgb(theme::TEXT))
             .child(
                 div()
-                    .w(px(620.))
+                    .w_full()
+                    .max_w(px(660.))
+                    .flex_shrink_0()
+                    .my_auto()
+                    .p_5()
                     .flex()
                     .flex_col()
                     .gap_5()
@@ -68,6 +75,9 @@ impl MainWindow {
                             .child(
                                 div()
                                     .id("skip-guide")
+                                    .border_1()
+                                    .border_color(transparent_black())
+                                    .reachable()
                                     .text_sm()
                                     .text_color(rgb(theme::MUTED))
                                     .cursor_pointer()
@@ -90,15 +100,9 @@ impl MainWindow {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .size(px(28.))
-                        .rounded_full()
-                        .bg(rgb(theme::ACCENT_SOFT))
-                        .text_color(rgb(theme::ACCENT_HOVER))
-                        .flex()
-                        .justify_center()
-                        .items_center()
+                        .w(px(16.))
                         .text_sm()
-                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::FAINT))
                         .child(n),
                 )
                 .child(
@@ -114,19 +118,7 @@ impl MainWindow {
             .flex()
             .flex_col()
             .gap_5()
-            .child(
-                div()
-                    .size(px(52.))
-                    .rounded_xl()
-                    .bg(rgb(theme::ACCENT))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
-                    .child("N"),
-            )
+            .child(mark(44.))
             .child(
                 div()
                     .flex()
@@ -135,13 +127,13 @@ impl MainWindow {
                     .child(
                         div()
                             .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Bienvenido a Nexora IA"),
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Tus videos largos, en clips cortos"),
                     )
                     .child(
                         div()
                             .text_color(rgb(theme::MUTED))
-                            .child("Convierte tus videos largos en clips cortos, listos para subir. Sin saber editar."),
+                            .child("Nexora IA los corta por ti, listos para subir. No hace falta saber editar."),
                     ),
             )
             .child(
@@ -205,7 +197,6 @@ impl MainWindow {
                 .items_center()
                 .gap_3()
                 .py_1()
-                .child(dot(if tool.ok { Tone::Ok } else { Tone::Warn }))
                 .child(div().flex_1().text_sm().child(tool.name.clone()))
                 .child(badge(
                     if tool.ok { "Listo" } else { "Falta" },
@@ -225,7 +216,7 @@ impl MainWindow {
                     .child(
                         div()
                             .text_2xl()
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child("Prepara tu equipo"),
                     )
                     .child(div().text_color(rgb(theme::MUTED)).child(
@@ -242,7 +233,7 @@ impl MainWindow {
                             .items_center()
                             .gap_2()
                             .child(dot(tone))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                             .when(!setup.profile.is_empty() && !checking, |d| {
                                 d.child(div().flex_1()).child(caption(
                                     setup.profile.split(" | ").next().unwrap_or_default().to_string(),
@@ -250,12 +241,11 @@ impl MainWindow {
                             }),
                     )
                     .children(rows)
-                    .when(setup.busy || !setup.status.is_empty(), |d| {
+                    .when(!setup.status.is_empty(), |d| {
                         d.child(caption(setup.status.clone()))
                     })
-                    .when(setup.busy && setup.progress > 0.0, |d| {
-                        d.child(progress_bar(setup.progress))
-                    }),
+                    // The one at work: the list above already names the rest.
+                    .children(self.setup_download().map(|d| download_row(d).pt_2())),
             )
             .child(
                 div()
@@ -317,19 +307,15 @@ impl MainWindow {
                 .bg(rgb(theme::PANEL))
                 .border_1()
                 .border_color(rgb(theme::BORDER))
+                .reachable()
                 .cursor_pointer()
-                .hover(|d| d.border_color(rgb(theme::ACCENT)).bg(rgb(theme::RAISED)))
+                .hover(|d| d.bg(rgb(theme::RAISED)))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
+                        .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
                         .child(badge(tag, tone)),
                 )
                 .child(caption(text))
@@ -353,7 +339,7 @@ impl MainWindow {
                     .child(
                         div()
                             .text_2xl()
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .child("Elige tu IA"),
                     )
                     .child(div().text_color(rgb(theme::MUTED)).child(
@@ -385,7 +371,7 @@ impl MainWindow {
                             "guide-cloud",
                             "En la nube",
                             "Con token",
-                            Tone::Accent,
+                            Tone::Neutral,
                             "OpenAI, Claude, Gemini, Ollama Cloud y más. Rápida aunque tu equipo sea modesto; solo pegas tu token.",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {

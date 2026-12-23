@@ -6,26 +6,31 @@
 //! base URL: Ollama, llama.cpp, LM Studio, Gemini, Groq, OpenRouter, DeepSeek, Mistral).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use nexora_ui::{Action, Bindings, ProviderItem, Ui};
+use nexora_ui::{Action, Bindings, Place, ProviderItem, Toast, Ui};
 use serde::{Deserialize, Serialize};
 use strands::Agent;
 use strands::Model;
 use strands::models::anthropic::AnthropicModel;
 use strands::models::openai::{OpenAIApi, OpenAIClientConfig, OpenAIModel};
 
-use crate::ai::Ollama;
+use crate::ai::usage::{self, Area, Tokens};
+use crate::app::notice;
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::home::{self, Settings};
+use crate::infra::process::{Cancelled, check};
 use crate::infra::secrets;
 use crate::system::profile::Profile;
 
 mod catalog;
+mod models;
 
 pub use catalog::{PRESETS, ProviderKind, preset};
+pub use models::cost_of;
 
 /// What the user changed for a provider (saved in settings.json).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -42,6 +47,8 @@ pub struct Resolved {
     pub model: String,
     pub base_url: Option<String>,
     pub key: Option<String>,
+    /// Tokens the local Ollama must have room for; 0 is what it gives.
+    pub context: u32,
 }
 
 impl Resolved {
@@ -84,6 +91,10 @@ pub fn resolve(kind: ProviderKind, settings: &Settings, profile: Option<&Profile
         model,
         base_url,
         key: token(kind),
+        context: match kind {
+            ProviderKind::Ollama => profile.map_or(0, |p| p.chat_ctx),
+            _ => 0,
+        },
     }
 }
 
@@ -124,7 +135,12 @@ pub fn build_model(r: &Resolved) -> Result<Arc<dyn Model>> {
         } else {
             OpenAIApi::Chat
         })
-        .model_id(r.model.clone())
+        .model_id(match r.kind {
+            ProviderKind::Ollama => {
+                crate::ai::Ollama::at(r.base_url.as_deref()).roomy(&r.model, r.context)
+            }
+            _ => r.model.clone(),
+        })
         .api_key(key)
         .maybe_client_config(client_config)
         .build()
@@ -140,19 +156,63 @@ pub fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("No se pudo iniciar el motor asíncrono")
 }
 
-/// One prompt, one answer, no tools and no memory (used by the clip finder).
-pub fn complete(r: &Resolved, prompt: &str) -> Result<String> {
+/// Everything an agent has used since it was built.
+pub fn used(agent: &Agent) -> Tokens {
+    let metrics = agent.metrics();
+    Tokens {
+        calls: metrics.cycle_count,
+        input: metrics.accumulated_usage.total_prompt_tokens(),
+        output: metrics.accumulated_usage.output_tokens,
+    }
+}
+
+/// A server on this computer is either open or not: waiting and calling again would only
+/// delay the news. `None` keeps the usual attempts, for a network that comes and goes.
+pub fn attempts(r: &Resolved) -> Option<Vec<strands::RetryStrategy>> {
+    preset(r.kind).local.then(Vec::new)
+}
+
+/// Ends when the user cancels.
+async fn cancelled(cancel: Option<&AtomicBool>) {
+    while check(cancel).is_ok() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One prompt, one answer, no tools and no memory.
+pub fn complete(r: &Resolved, prompt: &str, area: Area) -> Result<String> {
+    complete_unless(r, prompt, area, None)
+}
+
+/// The same for the clip finder, which the user can cancel meanwhile.
+pub fn complete_unless(
+    r: &Resolved,
+    prompt: &str,
+    area: Area,
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
     let model = build_model(r)?;
     let rt = runtime()?;
     let prompt = prompt.to_string();
     rt.block_on(async move {
-        let mut agent = Agent::builder().model(model).printer(false).build()?;
-        let reply =
-            tokio::time::timeout(Duration::from_secs(300), agent.invoke(prompt.as_str())).await;
+        let mut agent = Agent::builder()
+            .model(model)
+            .printer(false)
+            .maybe_retry_strategy(attempts(r))
+            .build()?;
+        let reply = tokio::select! {
+            reply = tokio::time::timeout(
+                Duration::from_secs(300),
+                agent.invoke(prompt.as_str()),
+            ) => Some(reply),
+            () = cancelled(cancel) => None,
+        };
+        usage::record(r.kind, &r.model, area, used(&agent));
         let _ = agent.shutdown().await;
         match reply {
-            Ok(result) => Ok(result?.to_string()),
-            Err(_) => bail!("La IA no respondió en 5 minutos"),
+            Some(Ok(result)) => Ok(result?.to_string()),
+            Some(Err(_)) => bail!("La IA no respondió en 5 minutos"),
+            None => bail!(Cancelled),
         }
     })
 }
@@ -168,21 +228,49 @@ pub fn test(r: &Resolved) -> Result<String> {
     let model = build_model(r)?;
     let rt = runtime()?;
     rt.block_on(async move {
-        let mut agent = Agent::builder().model(model).printer(false).build()?;
+        let mut agent = Agent::builder()
+            .model(model)
+            .printer(false)
+            .retry_strategy(Vec::new())
+            .build()?;
         let reply = tokio::time::timeout(
             Duration::from_secs(90),
             agent.invoke("Responde solo con la palabra: OK"),
         )
         .await;
+        usage::record(r.kind, &r.model, Area::Texts, used(&agent));
         let _ = agent.shutdown().await;
         match reply {
-            Ok(result) => Ok(result?.to_string()),
+            Ok(Ok(result)) => Ok(result.to_string()),
+            Ok(Err(e)) => {
+                let error = anyhow::Error::from(e);
+                Err(match r.kind {
+                    ProviderKind::Ollama => {
+                        error.context("Ollama no responde. Ábrelo y prueba otra vez")
+                    }
+                    kind if preset(kind).local => {
+                        error.context("El servidor no responde. Ábrelo y prueba otra vez")
+                    }
+                    _ => error,
+                })
+            }
             Err(_) => bail!("La IA no respondió en 90 segundos"),
         }
     })
 }
 
 // ------------------------------------------------------------------ UI binding
+
+/// Shown in the list of providers.
+fn cost(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Ollama | ProviderKind::LlamaCpp => "Gratis · en tu equipo",
+        ProviderKind::Gemini | ProviderKind::Groq => "De pago · con cuota gratis",
+        ProviderKind::OpenRouter => "Gratis y de pago",
+        ProviderKind::Custom => "Según el servicio",
+        _ => "De pago",
+    }
+}
 
 fn items(settings: &Settings, profile: Option<&Profile>) -> Vec<ProviderItem> {
     PRESETS
@@ -207,7 +295,10 @@ fn items(settings: &Settings, profile: Option<&Profile>) -> Vec<ProviderItem> {
                 model: saved.model,
                 model_placeholder: fallback.model,
                 base_url: saved.base_url,
-                url_editable: p.local || p.kind == ProviderKind::Custom,
+                url_editable: p.kind == ProviderKind::Custom,
+                cost: cost(p.kind).into(),
+                free_quota: matches!(p.kind, ProviderKind::Gemini | ProviderKind::Groq),
+                models: Arc::new(models::list(p.kind)),
                 key_url: p.key_url.into(),
             }
         })
@@ -235,11 +326,32 @@ pub fn refresh(session: &Shared, ui: &Ui) {
     });
 }
 
-fn refresh_ollama_models(ui: &Ui) {
-    let ui = ui.clone();
+/// Looks for the installed models and, once a day, for the prices.
+pub fn refresh_models(session: &Shared, ui: &Ui) {
+    let (session, ui) = (session.clone(), ui.clone());
     thread::spawn(move || {
-        let models = Ollama::new().installed_models().unwrap_or_default();
-        ui.update(move |st| st.providers.ollama_models = models);
+        if let Some(url) = models::update_local() {
+            // LM Studio and llama-server use different ports: the one that is open wins.
+            let mut s = session.guard();
+            let entry = s
+                .settings
+                .providers
+                .entry(ProviderKind::LlamaCpp)
+                .or_default();
+            if entry.base_url != url {
+                entry.base_url = url.into();
+                drop(s);
+                save(&session);
+            }
+        }
+        refresh(&session, &ui);
+        let result = models::update_prices();
+        if let Err(e) = &result {
+            crate::infra::diagnostics::write(&format!("precios de los modelos: {e:#}"));
+        }
+        let offline = result.is_err();
+        refresh(&session, &ui);
+        ui.update(move |st| st.providers.prices_failed = offline);
     });
 }
 
@@ -251,9 +363,9 @@ fn save(session: &Shared) {
 
 pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
     refresh(&session, ui);
-    refresh_ollama_models(ui);
-    bindings.on(move |action, _state, ui| {
-        let status = |text: String| ui.update(move |st| st.providers.status = text);
+    refresh_models(&session, ui);
+    bindings.on(move |action, state, ui| {
+        let tell = |toast: Toast| ui.update(move |st| st.toast(toast));
         match action {
             Action::UseProvider(index) => {
                 let Some(p) = PRESETS.get(*index) else {
@@ -261,7 +373,13 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                 };
                 session.guard().settings.active_provider = p.kind;
                 save(&session);
-                status(format!("Ahora se usa: {}", p.name));
+                tell(if p.needs_key && token(p.kind).is_none() {
+                    Toast::need(format!("Falta el token de {}", p.name))
+                        .text("Pégalo en su ficha y pulsa «Guardar»")
+                        .go("Abrir IA", Place::Ai)
+                } else {
+                    Toast::done(format!("Ahora se usa {}", p.name))
+                });
                 crate::ai::assistant::reset(&session);
                 refresh(&session, ui);
             }
@@ -277,7 +395,7 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                 if let Some(key) = key
                     && let Err(e) = secrets::set(p.id, key)
                 {
-                    status(format!("Error: {e:#}"));
+                    tell(notice::failed("No se pudo guardar el token", &e));
                     return true;
                 }
                 {
@@ -287,7 +405,12 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     entry.base_url = base_url.trim().to_string();
                 }
                 save(&session);
-                status(format!("{} guardado.", p.name));
+                let toast = Toast::done(format!("{} guardado", p.name));
+                tell(if state.providers.active == *index {
+                    toast
+                } else {
+                    toast.act("Usar esta IA", Action::UseProvider(*index))
+                });
                 crate::ai::assistant::reset(&session);
                 refresh(&session, ui);
             }
@@ -296,8 +419,8 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     return true;
                 };
                 match secrets::delete(p.id) {
-                    Ok(()) => status(format!("Token de {} borrado.", p.name)),
-                    Err(e) => status(format!("Error: {e:#}")),
+                    Ok(()) => tell(Toast::done(format!("Token de {} borrado", p.name))),
+                    Err(e) => tell(notice::failed("No se pudo borrar el token", &e)),
                 }
                 crate::ai::assistant::reset(&session);
                 refresh(&session, ui);
@@ -317,21 +440,21 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     st.providers.status = format!("Probando {label}…");
                 });
                 thread::spawn(move || {
-                    let message = match test(&resolved) {
-                        Ok(reply) => format!(
-                            "✔ Conexión correcta con {}. Respuesta: {}",
-                            resolved.label(),
-                            reply.trim()
-                        ),
-                        Err(e) => format!("✖ No funcionó: {e:#}"),
+                    let toast = match test(&resolved) {
+                        Ok(_) => Toast::done("Conexión correcta").text(resolved.label()),
+                        Err(e) => {
+                            crate::infra::diagnostics::write(&format!("probar la IA: {e:#}"));
+                            notice::failed("No hubo conexión con la IA", &e)
+                        }
                     };
                     ui.update(move |st| {
                         st.providers.busy = false;
-                        st.providers.status = message;
+                        st.providers.status.clear();
+                        st.toast(toast);
                     });
                 });
             }
-            Action::RefreshOllamaModels => refresh_ollama_models(ui),
+            Action::RefreshModels => refresh_models(&session, ui),
             Action::SetAutoHelp(value) => {
                 session.guard().settings.auto_help = *value;
                 save(&session);
@@ -381,6 +504,21 @@ mod tests {
         let r = resolve(ProviderKind::LlamaCpp, &settings, None);
         assert_eq!(r.model, "qwen3-4b");
         assert_eq!(r.base_url.as_deref(), Some("http://127.0.0.1:1234/v1"));
+    }
+
+    #[test]
+    fn a_closed_local_server_is_told_soon() {
+        // A port that was free a moment ago: nobody answers there.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut r = resolve(ProviderKind::LlamaCpp, &Settings::default(), None);
+        r.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+        let started = std::time::Instant::now();
+        let error = test(&r).unwrap_err();
+        assert!(format!("{error:#}").starts_with("El servidor no responde"));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        println!("tardó {:?}: {error:#}", started.elapsed());
     }
 
     #[test]

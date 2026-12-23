@@ -30,6 +30,12 @@ tokio = { version = "1", default-features = false, features = ["rt", "time", "ne
 keyring = "4"
 futures = "0.3"
 nexora-ui = { path = "ui" }
+# Días y meses en hora local para el uso de la IA (gpui ya la trae).
+jiff = "0.2"
+# Nombre de las tipografías que añade el usuario (gpui ya la trae).
+ttf-parser = "0.25"
+# Fotos de los canales de Kick (gpui ya la trae).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 ureq = { version = "3.5", features = ["json"] }
 # Instalador: descomprime whisper.cpp (zip en Windows, tar.gz en Linux).

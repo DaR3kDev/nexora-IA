@@ -5,7 +5,7 @@
 //! of log never grows our RAM.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,25 @@ pub fn check(cancel: Option<&AtomicBool>) -> Result<()> {
         bail!(Cancelled);
     }
     Ok(())
+}
+
+/// Does work whose crash must not leave the app waiting for it: a crash is an error.
+pub fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|crash| {
+        let why = crash
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| crash.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("sin detalles");
+        Err(anyhow!("Error interno de Nexora: {why}"))
+    })
+}
+
+#[test]
+fn a_crash_is_an_error() {
+    assert_eq!(guarded(|| Ok(1)).unwrap(), 1);
+    let error = guarded::<()>(|| panic!("se rompió {}", 1)).unwrap_err();
+    assert!(error.to_string().contains("se rompió 1"));
 }
 
 /// Folder of the running executable (portable distributions ship tools next to it).
@@ -116,6 +135,9 @@ pub fn require(name: &str) -> Result<PathBuf> {
     })
 }
 
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
+
 /// A `Command` that never opens a console window on Windows (the app is a GUI program).
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
@@ -123,8 +145,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(NO_WINDOW);
     }
     cmd
 }
@@ -149,12 +170,39 @@ fn read_tail(mut reader: impl Read, max: usize) -> Vec<u8> {
 
 /// Runs a process that the user can cancel. Returns stdout when `capture_stdout`.
 pub fn run(
-    mut cmd: Command,
+    cmd: Command,
     tool: &str,
     cancel: Option<&AtomicBool>,
     capture_stdout: bool,
 ) -> Result<String> {
+    execute(cmd, tool, cancel, capture_stdout, None)
+}
+
+/// The same, with each line of stdout as soon as it is written.
+pub fn run_lines(
+    cmd: Command,
+    tool: &str,
+    cancel: Option<&AtomicBool>,
+    on_line: &dyn Fn(&str),
+) -> Result<()> {
+    execute(cmd, tool, cancel, true, Some(on_line)).map(|_| ())
+}
+
+fn execute(
+    mut cmd: Command,
+    tool: &str,
+    cancel: Option<&AtomicBool>,
+    capture_stdout: bool,
+    on_line: Option<&dyn Fn(&str)>,
+) -> Result<String> {
     check(cancel)?;
+    // Long work gives way to whatever the user is doing: alone, it is just as fast.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL: u32 = 0x4000;
+        cmd.creation_flags(NO_WINDOW | BELOW_NORMAL);
+    }
     cmd.stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(if capture_stdout {
@@ -178,16 +226,34 @@ pub fn run(
             .unwrap_or_default()
     });
     let stdout = child.stdout.take();
+    let (send, lines) = std::sync::mpsc::channel::<String>();
+    let by_lines = on_line.is_some();
     let out_thread = std::thread::spawn(move || {
         let mut out = Vec::new();
-        if let Some(mut s) = stdout {
+        let Some(mut stdout) = stdout else {
+            return out;
+        };
+        if !by_lines {
             // What we capture (ffprobe, -encoders) is small.
-            let _ = s.read_to_end(&mut out);
+            let _ = stdout.read_to_end(&mut out);
+            return out;
         }
+        let mut reader = BufReader::new(stdout);
+        while reader.read_until(b'\n', &mut out).is_ok_and(|n| n > 0) {
+            let _ = send.send(String::from_utf8_lossy(&out).trim_end().to_string());
+            out.clear();
+        }
+        out.clear();
         out
     });
 
+    let tell = || {
+        if let Some(on_line) = on_line {
+            lines.try_iter().for_each(|line| on_line(&line));
+        }
+    };
     let status = loop {
+        tell();
         if let Some(status) = child.try_wait()? {
             break status;
         }
@@ -203,6 +269,7 @@ pub fn run(
 
     let err = err_thread.join().unwrap_or_default();
     let out = out_thread.join().unwrap_or_default();
+    tell();
     if !status.success() {
         let detail = String::from_utf8_lossy(&err).trim().to_string();
         let detail = if detail.is_empty() {

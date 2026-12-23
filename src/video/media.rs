@@ -60,6 +60,34 @@ pub fn has_audio(path: &Path) -> bool {
         .unwrap_or(true)
 }
 
+/// The name of each audio track, in order; empty if it has none.
+pub fn audio_tracks(path: &Path) -> Vec<String> {
+    let Ok(probe) = ffprobe() else {
+        return Vec::new();
+    };
+    let mut cmd = command(probe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index:stream_tags=title,handler_name",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let json = run(cmd, "ffprobe", None, true).unwrap_or_default();
+    let probe: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    let name = |stream: &serde_json::Value| {
+        let tags = &stream["tags"];
+        let name = tags["title"].as_str().or(tags["handler_name"].as_str());
+        name.unwrap_or_default().to_string()
+    };
+    let streams = probe["streams"].as_array();
+    streams.into_iter().flatten().map(name).collect()
+}
+
 /// Width and height as shown: phone videos are often stored sideways with a rotation mark.
 pub fn frame_size(path: &Path) -> Result<(u32, u32)> {
     let mut cmd = command(ffprobe()?);
@@ -111,9 +139,10 @@ pub fn can_draw_subtitles() -> bool {
 }
 
 /// Extracts one block of audio straight from the video as 16 kHz mono WAV (Whisper's
-/// input). The full-length WAV is never written: only the current block exists.
+/// input), of the audio track `track` (from 0). The full-length WAV is never written: only the current block exists.
 pub fn extract_audio_block(
     video: &Path,
+    track: usize,
     start: f64,
     length: f64,
     out: &Path,
@@ -135,6 +164,7 @@ pub fn extract_audio_block(
         "-i",
     ])
     .arg(video)
+    .args(["-map", &format!("0:a:{track}")])
     .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
     .arg(out);
     run(cmd, "ffmpeg (audio)", cancel, false).map(|_| ())

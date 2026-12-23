@@ -9,6 +9,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -17,6 +19,8 @@ use crate::infra::fsx::{self, TempDir};
 use crate::infra::process::{self, check};
 use crate::infra::{download, home};
 use crate::video::media;
+
+pub mod channel;
 
 /// Pieces downloaded at the same time; more would not be faster for most connections.
 const WORKERS: usize = 4;
@@ -28,7 +32,7 @@ pub enum Link {
     Recording { channel: String, id: String },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Recording {
     pub id: String,
     pub channel: String,
@@ -36,6 +40,9 @@ pub struct Recording {
     /// "2026-12-19 19:34:30", in UTC; empty when unknown.
     pub started: String,
     pub secs: f64,
+    /// "Just Chatting".
+    pub category: String,
+    pub views: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +129,11 @@ fn read_recordings(channel: &str, answer: &Value) -> Vec<Recording> {
                 },
                 started: v["start_time"].as_str().unwrap_or_default().into(),
                 secs: v["duration"].as_f64().unwrap_or_default() / 1000.0,
+                category: v["categories"][0]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                views: v["views"].as_u64().unwrap_or_default(),
             })
         })
         .collect()
@@ -132,6 +144,18 @@ impl Recording {
     pub fn date(&self) -> &str {
         self.started.get(..10).unwrap_or_default()
     }
+
+    /// The day it started where the user is; `date` is the one in UTC.
+    pub fn local_day(&self) -> Option<Date> {
+        local_day(&self.started)
+    }
+}
+
+/// "2026-12-19 19:34:30", in UTC, to the day where the user is.
+pub fn local_day(started: &str) -> Option<Date> {
+    let time: jiff::civil::DateTime = started.parse().ok()?;
+    let there = time.to_zoned(TimeZone::UTC).ok()?;
+    Some(there.with_time_zone(TimeZone::system()).date())
 }
 
 /// The channel's latest recorded streams, the newest first.
@@ -490,6 +514,12 @@ mod tests {
         let pieces = read_pieces(list, "https://a.b/c/1.m3u8");
         assert_eq!(pieces[0].url, "https://a.b/c/0.ts");
         assert_eq!((pieces[1].start, pieces[1].secs), (10.0, 5.5));
+    }
+
+    #[test]
+    fn reads_the_day() {
+        assert!(local_day("2026-12-19 19:34:30").is_some());
+        assert_eq!(local_day(""), None);
     }
 
     #[test]

@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use nexora_ui::Ui;
 use strands::{ToolError, tools};
 
-use crate::ai::providers;
+use crate::ai::{providers, taste};
 use crate::app::session::{Shared, UiMutexExt};
 use crate::app::{setup, studio};
 use crate::infra::home;
+use crate::video::recipe;
 
 /// The app, as seen by the agent.
 pub(super) struct AppTools {
@@ -205,18 +206,25 @@ impl AppTools {
 
     /// Cambia las opciones de edición. Deja vacío lo que no quieras cambiar.
     #[tool]
+    #[allow(clippy::too_many_arguments)] // each one is a field for the AI
     pub(super) async fn configurar_edicion(
         &self,
         /// Formato: "original", "horizontal" (16:9), "vertical" (9:16, TikTok/Reels/Shorts) o "dividido" (cámara + juego).
         formato: Option<String>,
         /// Solo para "dividido": esquina de la cámara, 1 arriba-izquierda, 2 arriba-derecha, 3 abajo-izquierda, 4 abajo-derecha.
         camara: Option<u32>,
+        /// Calidad: "automatica" (la del video original), "1080p", "2k" o "4k".
+        calidad: Option<String>,
         /// Duración máxima de cada clip en segundos (15, 30, 60 o 90).
         duracion_segundos: Option<u32>,
+        /// Cuántos clips sacar de cada video: "mejores" (descarta el relleno), "5", "10" o "todos".
+        cantidad: Option<String>,
         /// true para crear además un video con todos los clips unidos.
         montaje: Option<bool>,
         /// true para poner en los clips subtítulos con lo que se dice; false para quitarlos.
         subtitulos: Option<bool>,
+        /// Diseño de los subtítulos: "viral", "caja", "impacto", "karaoke", "neón", "cine" o "clásico".
+        diseno_subtitulos: Option<String>,
         /// Carpeta donde guardar los clips (ruta completa, "Videos", "Escritorio"…).
         carpeta_salida: Option<String>,
     ) -> Result<String, ToolError> {
@@ -230,6 +238,44 @@ impl AppTools {
                 "dividido" | "split" | "camara" | "cámara" => 3,
                 other => return Err(ToolError::msg(format!("Formato desconocido: {other}"))),
             }),
+        };
+        let quality = match calidad.as_deref().map(|c| c.trim().to_lowercase()) {
+            None => None,
+            Some(c) if c.is_empty() => None,
+            Some(c) => Some(match c.as_str() {
+                "automatica" | "automática" | "auto" => 0,
+                "1080p" | "1080" | "full hd" => 1,
+                "2k" | "1440p" | "1440" => 2,
+                "4k" | "2160p" | "2160" => 3,
+                other => return Err(ToolError::msg(format!("Calidad desconocida: {other}"))),
+            }),
+        };
+        let clip_count = match cantidad.as_deref().map(|c| c.trim().to_lowercase()) {
+            None => None,
+            Some(c) if c.is_empty() => None,
+            Some(c) => Some(match c.as_str() {
+                "5" => 1,
+                "10" => 2,
+                "todos" => 3,
+                c if c.contains("mejores") => 0,
+                other => {
+                    return Err(ToolError::msg(format!(
+                        "Cantidad no disponible: {other}. Usa mejores, 5, 10 o todos"
+                    )));
+                }
+            }),
+        };
+        let look = match diseno_subtitulos.map(|d| d.trim().to_lowercase()) {
+            None => None,
+            Some(d) if d.is_empty() => None,
+            Some(d) => {
+                let known = nexora_ui::TextLook::designs()
+                    .into_iter()
+                    .find(|(name, _)| name.to_lowercase() == d);
+                let (_, look) =
+                    known.ok_or_else(|| ToolError::msg(format!("Diseño desconocido: {d}")))?;
+                Some(look)
+            }
         };
         let output_dir = match carpeta_salida.filter(|c| !c.trim().is_empty()) {
             Some(c) => {
@@ -249,16 +295,20 @@ impl AppTools {
                 camera: camara
                     .filter(|c| (1..=4).contains(c))
                     .map(|c| c as usize - 1),
+                quality,
                 max_clip_secs: duracion_segundos,
+                clip_count,
                 montage: montaje,
                 subtitles: subtitulos,
+                look,
                 output_dir,
             },
         );
         let st = self.session.guard().settings.clone();
         Ok(format!(
-            "Listo: formato {}, clips de hasta {secs} s, montaje {}, subtítulos {}.",
+            "Listo: formato {}, calidad {}, clips de hasta {secs} s, montaje {}, subtítulos {}.",
             LAYOUT_NAMES[st.layout.min(3)],
+            nexora_ui::QUALITIES[st.quality.min(3)].to_lowercase(),
             if st.montage { "sí" } else { "no" },
             if st.subtitles { "sí" } else { "no" }
         ))
@@ -268,7 +318,12 @@ impl AppTools {
     #[tool]
     pub(super) async fn generar_clips(&self) -> Result<String, ToolError> {
         studio::start(&self.session, &self.ui).map_err(ToolError::msg)?;
-        Ok("Generación iniciada. El progreso se ve en la pestaña «Crear clips».".into())
+        let mut text =
+            "Generación iniciada. El progreso se ve en la pestaña «Crear clips».".to_string();
+        if self.session.guard().settings.ask_first {
+            text.push_str(" Antes de cortar, el usuario elige allí los momentos y pulsa «Cortar».");
+        }
+        Ok(text)
     }
 
     /// Cancela la generación de clips en curso.
@@ -315,6 +370,41 @@ impl AppTools {
         }
         setup::prepare(self.session.clone(), self.ui.clone());
         Ok("Descarga iniciada. El progreso se ve en la pestaña «Equipo y modelos».".into())
+    }
+
+    /// Los últimos clips hechos, del más nuevo al más viejo: título, duración, video de origen, lo que se dice y si al usuario le sirvió.
+    #[tool]
+    pub(super) async fn ver_clips(
+        &self,
+        /// Cuántos, de 1 a 20 (por defecto 8).
+        cuantos: Option<u32>,
+    ) -> Result<String, ToolError> {
+        let clips = recipe::recent(
+            &home::edits_dir(),
+            cuantos.unwrap_or(8).clamp(1, 20) as usize,
+        );
+        if clips.is_empty() {
+            return Ok("Todavía no hay clips hechos en este equipo.".into());
+        }
+        let liked = taste::load(&home::taste_file());
+        let mut out = String::new();
+        for (n, clip) in clips.iter().enumerate() {
+            let source = clip.source.file_name().unwrap_or_default();
+            let said: String = clip.spoken().chars().take(300).collect();
+            let opinion = liked
+                .iter()
+                .rev()
+                .find(|e| e.title == clip.title)
+                .map_or("sin opinión", |e| e.verdict.label());
+            out.push_str(&format!(
+                "{}. «{}» ({:.0} s, de {}). Opinión: {opinion}. Se dice: {said}\n",
+                n + 1,
+                clip.title,
+                clip.end - clip.start,
+                source.to_string_lossy(),
+            ));
+        }
+        Ok(out)
     }
 
     /// Abre una carpeta en el explorador: "salida" (clips generados), "modelos" o "registros".

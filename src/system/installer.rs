@@ -98,10 +98,12 @@ pub fn can_install(tool: Tool) -> bool {
 }
 
 /// Installs one tool, or opens its download page when that is not possible.
+/// `progress(mb_done, mb_total)` is only called for what is downloaded here.
 pub fn install(
     tool: Tool,
     profile: &Profile,
     log: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<Outcome> {
     if tool == Tool::Ollama && has("ollama") {
@@ -114,7 +116,7 @@ pub fn install(
     }
     match tool {
         Tool::Ffmpeg => install_ffmpeg(log)?,
-        Tool::Whisper => install_whisper(profile, log, cancel)?,
+        Tool::Whisper => install_whisper(profile, log, progress, cancel)?,
         Tool::Ollama => {
             winget("Ollama.Ollama", log)?;
             start_ollama(log)?;
@@ -217,8 +219,8 @@ fn whisper_asset(cpu_only: bool) -> Option<&'static str> {
 }
 
 /// Finds the newest release that ships `asset` (binary builds are published in their own
-/// releases, not always the latest one).
-fn find_asset_url(asset: &str) -> Result<String> {
+/// releases, not always the latest one), and its SHA-256 if GitHub gives it.
+fn find_asset(asset: &str) -> Result<(String, Option<String>)> {
     let releases: serde_json::Value = download::agent()
         .get("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=15")
         .header("Accept", "application/vnd.github+json")
@@ -232,14 +234,18 @@ fn find_asset_url(asset: &str) -> Result<String> {
         .flatten()
         .flat_map(|r| r["assets"].as_array().into_iter().flatten())
         .find(|a| a["name"] == asset)
-        .and_then(|a| a["browser_download_url"].as_str())
-        .map(str::to_string)
+        .and_then(|a| {
+            let sum = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:"));
+            let url = a["browser_download_url"].as_str()?;
+            Some((url.to_string(), sum.map(str::to_string)))
+        })
         .with_context(|| format!("No hay una versión publicada con {asset}"))
 }
 
 fn install_whisper(
     profile: &Profile,
     log: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     if cfg!(target_os = "macos") {
@@ -247,8 +253,10 @@ fn install_whisper(
     }
     let gpu = profile.accel == Accel::Cuda;
     let first = whisper_asset(!gpu).context("No hay binario de whisper.cpp para este sistema")?;
-    match download_whisper_build(first, log, cancel) {
+    match download_whisper_build(first, log, progress, cancel) {
         Ok(()) if whisper_runs() => Ok(()),
+        // Stopped by the user: the other version is not what they want either.
+        Err(e) if process::is_cancelled(&e) => Err(e),
         result => {
             if let Err(e) = &result {
                 log(format!("   {e:#}"));
@@ -259,7 +267,7 @@ fn install_whisper(
                 bail!("whisper.cpp se descargó pero no arranca en este equipo");
             }
             log("   La versión para GPU no funcionó; instalando la versión para CPU…".into());
-            download_whisper_build(cpu, log, cancel)?;
+            download_whisper_build(cpu, log, progress, cancel)?;
             if !whisper_runs() {
                 bail!("whisper.cpp se descargó pero no arranca en este equipo");
             }
@@ -285,15 +293,18 @@ fn whisper_runs() -> bool {
 fn download_whisper_build(
     asset: &str,
     log: &dyn Fn(String),
+    progress: &dyn Fn(u64, u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
-    let url = find_asset_url(asset)?;
+    let (url, sum) = find_asset(asset)?;
     let archive = home::temp_dir().join(asset);
     log(format!("   Descargando {asset}…"));
-    download::to_file(
+    download::to_file_checked(
         &url,
         &archive,
+        sum.as_deref(),
         &|mb, total| {
+            progress(mb, total);
             if mb % 10 == 0 {
                 log(format!("   {mb} / {total} MB"));
             }

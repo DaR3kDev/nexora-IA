@@ -19,8 +19,10 @@ use strands::{Agent, AgentStreamEvent, CancelHandle, CancelOptions};
 use crate::ai::Ollama;
 use crate::ai::providers::{self, ProviderKind, Resolved};
 use crate::ai::skills;
+use crate::ai::taste;
+use crate::ai::usage::{self, Area, Tokens};
 use crate::app::session::{Shared, UiMutexExt};
-use crate::infra::diagnostics;
+use crate::infra::{diagnostics, home};
 
 const SYSTEM_PROMPT: &str = r#"Eres el asistente de Nexora IA, una aplicación de escritorio que convierte videos largos (streams, podcasts, partidas, clases) en clips cortos usando IA local.
 
@@ -30,7 +32,7 @@ Cómo funciona Nexora:
 3. Elige la duración máxima de cada clip (15, 30, 60 o 90 segundos) y si quiere además un montaje con todos los clips unidos. Los subtítulos vienen activados; se pueden quitar.
 4. Al generar, Nexora transcribe el audio con Whisper, la IA elige los mejores momentos y FFmpeg corta los clips (usando la tarjeta gráfica si existe).
 5. En «Editar video» se ve cada clip y se le corrigen textos, recorte, música y logo. En «Skills» están las guías que sigue la IA para elegir y titular clips: se crean, se editan y se descargan de GitHub.
-6. En «Directos de Kick» se trae un directo grabado por su enlace y se siguen streamers: cuando uno termina un directo, Nexora saca sus clips sola.
+6. En «Mis clips» están los clips de todos los trabajos, con buscador. En «Directos de Kick» se trae un directo grabado por su enlace y se siguen streamers: cuando uno termina un directo, Nexora saca sus clips sola.
 7. En «Redes» el usuario vincula YouTube, TikTok, Instagram y X con sus propias claves y publica ahí sus videos. Tú no puedes publicar: lo hace el usuario con el botón.
 Necesita FFmpeg, whisper.cpp y una IA: Ollama (local, gratis) o un servicio en la nube con token (pestaña "IA").
 
@@ -41,11 +43,18 @@ Tus reglas:
 - Si el usuario nombra una carpeta (Videos, Descargas, Escritorio o una ruta), usa buscar_videos y luego agregar_videos.
 - Si falta algo (FFmpeg, whisper.cpp, Ollama o un modelo), dilo claramente y da el paso exacto para resolverlo. Para descargar los modelos usa preparar_modelos.
 - Si algo falló, usa estado_trabajo, explica la causa con palabras simples y propone la solución.
+- Si pregunta por sus clips (cuál publicar, de qué tratan, qué título ponerles), usa ver_clips antes de responder.
 - Nunca inventes rutas, resultados ni el estado del trabajo: compruébalo con las herramientas.
 - No pidas tokens ni contraseñas en el chat: los tokens se pegan en la pestaña "IA"."#;
 
-/// Room for the skills in the instructions, small enough for a local model.
-const SKILL_CHARS: usize = 3500;
+/// Letters for the skills and for what the user thought of the clips.
+fn room(r: &Resolved) -> (usize, usize) {
+    match r.context {
+        _ if !providers::preset(r.kind).local => (20_000, 6000),
+        12_000.. => (8000, 4000),
+        _ => (3500, 1200),
+    }
+}
 
 enum Command {
     Send(String),
@@ -128,7 +137,7 @@ pub fn release_local_model(session: &Shared) {
         providers::active(&s.settings, s.profile.as_ref())
     };
     if r.kind == ProviderKind::Ollama {
-        Ollama::new().unload(&r.model);
+        Ollama::at(r.base_url.as_deref()).unload_chat(&r.model);
     }
 }
 
@@ -195,7 +204,16 @@ fn run_worker(
         let (resolved, a) = agent.as_mut().expect("agent");
         *cancel.guard() = Some(a.cancel_handle());
 
+        let before = providers::used(a);
         let outcome = rt.block_on(chat(a, &text, &ui));
+        let after = providers::used(a);
+        // Also when it was stopped halfway: what it had answered is spent.
+        let used = Tokens {
+            calls: after.calls.saturating_sub(before.calls),
+            input: after.input.saturating_sub(before.input),
+            output: after.output.saturating_sub(before.output),
+        };
+        usage::record(resolved.kind, &resolved.model, Area::Assistant, used);
         *cancel.guard() = None;
         if let Err(e) = outcome {
             diagnostics::write(&format!("asistente: {e:#}"));
@@ -256,23 +274,25 @@ fn build_agent(r: &Resolved, session: &Shared, ui: &Ui) -> anyhow::Result<Agent>
         session: session.clone(),
         ui: ui.clone(),
     });
-    let guide = {
+    let (skill_chars, taste_chars) = room(r);
+    let (guide, niche) = {
         let s = session.guard();
-        skills::guide(
-            &crate::app::skills::active(&s.settings),
-            &s.settings.niche,
-            SKILL_CHARS,
-        )
+        let active = crate::app::skills::active(&s.settings);
+        let niche = s.settings.niche.clone();
+        (skills::guide(&active, &niche, skill_chars), niche)
     };
-    let prompt = match guide {
-        Some(guide) => format!("{SYSTEM_PROMPT}\n\n{guide}"),
-        None => SYSTEM_PROMPT.to_string(),
-    };
+    let learned = taste::guide(&taste::load(&home::taste_file()), &niche, taste_chars);
+    let mut prompt = SYSTEM_PROMPT.to_string();
+    for known in [guide, learned].into_iter().flatten() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&known);
+    }
     Ok(Agent::builder()
         .model(model)
         .system_prompt(prompt)
         .tools(tools.tools())
         .printer(false)
+        .maybe_retry_strategy(providers::attempts(r))
         .build()?)
 }
 
@@ -308,6 +328,7 @@ fn tool_label(name: &str) -> String {
         "estado_trabajo" => "Consultando el progreso…",
         "preparar_modelos" => "Preparando los modelos…",
         "abrir_carpeta" => "Abriendo la carpeta…",
+        "ver_clips" => "Mirando tus clips…",
         other => return format!("Usando {other}…"),
     };
     text.to_string()

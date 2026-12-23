@@ -2,26 +2,33 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, ImageSource, IntoElement,
-    ObjectFit, ParentElement, PathPromptOptions, RenderImage, Styled, StyledImage, Window, div,
-    img, prelude::*, px, rgb,
+    ObjectFit, ParentElement, PathPromptOptions, RenderImage, Styled, StyledImage, Window, canvas,
+    div, img, prelude::*, px, relative, rgb,
 };
 
+use crate::icons::icon;
+use crate::layout::Side;
 use crate::state::{
     Action, CAMERA_POSITIONS, CueItem, EditorState, LAYOUTS, PICTURE_PLACES, PreviewFrame,
-    TEXT_POSITIONS, TEXT_SIZES,
+    QUALITIES, QUALITY_HINT, TEXT_POSITIONS, TEXT_SIZES,
 };
+use crate::text_look::LookOf;
 use crate::theme;
-use crate::widgets::{button, caption, card, checkbox, danger_button, section, segmented, slider};
-use crate::window::MainWindow;
+use crate::widgets::{
+    block, button, button_with_key, caption, checkbox, cut_marks, danger_button, divided, pane,
+    section, segmented, slider, small_button,
+};
+use crate::window::{MainWindow, OPEN_KEY};
 
 /// The loudest a volume bar goes.
 const MAX_VOLUME: f32 = 1.5;
 
 /// "1:05.3"
-fn clock(seconds: f64) -> String {
+pub(crate) fn clock(seconds: f64) -> String {
     let tenths = (seconds.max(0.0) * 10.0).round() as u64;
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
@@ -35,7 +42,7 @@ fn volume(share: f32) -> f32 {
     (share * MAX_VOLUME * 20.0).round() / 20.0
 }
 
-fn to_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
+pub(crate) fn to_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
@@ -57,25 +64,6 @@ fn set<T: 'static>(
     move |value, _, cx| view.update(cx, |this, cx| this.edit(cx, |e| change(e, value)))
 }
 
-fn small_button(
-    id: ElementId,
-    label: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(theme::RAISED))
-        .text_xs()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme::HOVER)))
-        .child(label)
-        .on_click(on_click)
-}
-
 /// An imported file with a button to take it away.
 fn file_row(
     path: &Path,
@@ -91,7 +79,7 @@ fn file_row(
         .items_center()
         .gap_2()
         .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
-        .child(small_button(id.into(), "Quitar", on_remove))
+        .child(small_button(id, "Quitar", on_remove))
 }
 
 /// The name of a bar and its value.
@@ -136,6 +124,10 @@ impl MainWindow {
     }
 
     pub(crate) fn pause_preview(&mut self) {
+        if self.state.studio.review.playing {
+            self.state.studio.review.playing = false;
+            self.dispatch(Action::ReviewChanged);
+        }
         if self.state.editor.playing {
             self.state.editor.playing = false;
             self.dispatch(Action::EditorChanged);
@@ -187,6 +179,7 @@ impl MainWindow {
                 start,
                 end: (start + 2.5).min(editor.end),
                 text: "Escribe aquí".into(),
+                words: Vec::new(),
             },
         );
         editor.cues_edited = true;
@@ -226,6 +219,26 @@ impl MainWindow {
         }
     }
 
+    /// Asks for pictures as large as the place they fill, so they are never enlarged.
+    fn measure_preview(&mut self, area: (u32, u32), cx: &mut Context<Self>) {
+        if self.preview_area == area || area.0 < 2 || area.1 < 2 {
+            return;
+        }
+        self.preview_area = area;
+        cx.spawn(async move |this, cx| {
+            // While the window is being resized only the last size matters.
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                if this.preview_area == area {
+                    this.dispatch(Action::EditorScreen(area.0, area.1));
+                }
+            });
+        })
+        .detach();
+    }
+
     fn preview_panel(&self, view: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.state.editor;
         let length = e.length();
@@ -239,7 +252,7 @@ impl MainWindow {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(e.title.clone()),
             )
             .child(button(
@@ -249,6 +262,7 @@ impl MainWindow {
                 !e.loading && !e.exporting,
                 cx.listener(|this, _, _, cx| this.pick_file(Pick::Video, cx)),
             ));
+        let measured = view.clone();
         let screen = div()
             .flex_1()
             .min_h_0()
@@ -256,6 +270,20 @@ impl MainWindow {
             .rounded_lg()
             .overflow_hidden()
             .bg(rgb(0x000000))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let pixels = |side: gpui::Pixels| {
+                            (f32::from(side) * window.scale_factor()).round() as u32
+                        };
+                        let area = (pixels(bounds.size.width), pixels(bounds.size.height));
+                        measured.update(cx, |this, cx| this.measure_preview(area, cx));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .children(self.preview.clone().map(|image| {
                 img(ImageSource::Render(image))
                     .absolute()
@@ -299,10 +327,7 @@ impl MainWindow {
                 clock(e.position),
                 clock(length)
             )));
-        card()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+        pane()
             .child(title)
             .child(screen)
             .child(seek)
@@ -323,11 +348,13 @@ impl MainWindow {
         div()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap_1()
-            .child(div().w(px(42.)).text_sm().child(name))
+            .child(div().w(px(44.)).text_sm().child(name))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(48.))
                     .text_sm()
                     .text_color(rgb(theme::MUTED))
                     .child(clock(value)),
@@ -368,10 +395,10 @@ impl MainWindow {
                     .filter(|(_, c)| (e.start..e.end).contains(&((c.start + c.end) / 2.0)))
                     .map(|(i, cue)| {
                         let spoken = (cue.start..cue.end).contains(&now);
-                        let background = if selected == Some(i) {
-                            theme::ACCENT_SOFT
+                        let (background, border) = if selected == Some(i) {
+                            (theme::RAISED, theme::ACCENT)
                         } else {
-                            theme::RAISED
+                            (theme::PANEL, theme::BORDER)
                         };
                         div()
                             .id(ElementId::NamedInteger("cue".into(), i as u64))
@@ -385,6 +412,8 @@ impl MainWindow {
                             .text_sm()
                             .cursor_pointer()
                             .bg(rgb(background))
+                            .border_1()
+                            .border_color(rgb(border))
                             .hover(|s| s.bg(rgb(theme::HOVER)))
                             .on_click(cx.listener(move |this, _, _, cx| this.select_cue(i, cx)))
                             .child(
@@ -393,7 +422,7 @@ impl MainWindow {
                                     .w(px(44.))
                                     .text_xs()
                                     .text_color(rgb(if spoken {
-                                        theme::ACCENT_HOVER
+                                        theme::ACCENT
                                     } else {
                                         theme::FAINT
                                     }))
@@ -404,10 +433,10 @@ impl MainWindow {
                                 div()
                                     .id(ElementId::NamedInteger("cue-remove".into(), i as u64))
                                     .flex_shrink_0()
-                                    .px_1()
-                                    .text_color(rgb(theme::MUTED))
-                                    .hover(|d| d.text_color(rgb(theme::ERROR)))
-                                    .child("×")
+                                    .p_0p5()
+                                    .rounded_sm()
+                                    .hover(|d| d.bg(rgb(theme::ERROR_SOFT)))
+                                    .child(icon("close").text_color(rgb(theme::MUTED)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.remove_cue(i, cx)
@@ -445,6 +474,7 @@ impl MainWindow {
                 true,
                 set(view, |e, i| e.text_position = i),
             ))
+            .child(self.look_controls(LookOf::Editor, true, cx))
             .child(if e.cues.is_empty() {
                 caption("Este video no tiene texto todavía. Agrega el que quieras.")
                     .into_any_element()
@@ -534,7 +564,7 @@ impl MainWindow {
         let trim = section("Recorte")
             .child(self.trim_row(true, cx))
             .child(self.trim_row(false, cx))
-            .child(caption("«Aquí» corta en el punto que estás viendo."));
+            .child(caption("«Aquí» corta en el punto que estás viendo"));
         let format = section("Formato")
             .child(segmented(
                 "edit-layout",
@@ -552,7 +582,16 @@ impl MainWindow {
                         true,
                         set(view, |e, i| e.camera_index = i),
                     ))
-            });
+            })
+            .child(caption("Calidad al guardar"))
+            .child(segmented(
+                "edit-quality",
+                &QUALITIES,
+                e.quality_index,
+                true,
+                set(view, |e, i| e.quality_index = i),
+            ))
+            .child(caption(QUALITY_HINT));
         let sections = [
             trim,
             format,
@@ -566,9 +605,9 @@ impl MainWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_5()
             .overflow_y_scroll()
-            .children(sections.map(|s| s.flex_shrink_0()))
+            .children(divided(sections))
             .into_any_element()
     }
 
@@ -596,17 +635,20 @@ impl MainWindow {
             )
             .into_any_element()
         };
-        card()
+        block()
             .flex_shrink_0()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
             .when(!e.status.is_empty(), |d| {
                 d.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(if e.failed { theme::ERROR } else { theme::MUTED }))
+                        .text_color(rgb(theme::MUTED))
                         .child(e.status.clone()),
                 )
             })
-            .child(div().flex().gap_2().child(main_button).when(
+            .child(div().flex().flex_wrap().gap_2().child(main_button).when(
                 e.exported.is_some() && !e.exporting,
                 |d| {
                     d.child(button(
@@ -643,14 +685,21 @@ impl MainWindow {
             .into_any_element()
     }
 
+    pub(crate) fn pick_editor_video(&mut self, cx: &mut Context<Self>) {
+        let e = &self.state.editor;
+        if !e.loading && !e.exporting {
+            self.pick_file(Pick::Video, cx);
+        }
+    }
+
     fn empty_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.state.editor;
-        let message = if e.loading || e.failed {
+        let message = if e.loading {
             e.status.clone()
         } else {
             "Arrastra aquí un video o un clip".into()
         };
-        div()
+        let area = div()
             .id("editor-empty")
             .size_full()
             .flex()
@@ -658,21 +707,24 @@ impl MainWindow {
             .justify_center()
             .items_center()
             .gap_3()
-            .rounded_xl()
-            .border_1()
-            .border_dashed()
-            .border_color(rgb(theme::HOVER))
-            .child(div().text_sm().child(message))
+            .relative()
+            .children(cut_marks())
+            .child(div().text_lg().child(message))
             .child(caption(
-                "También puedes pulsar «Editar» en cualquiera de los clips que generes.",
+                "También puedes pulsar «Editar» en cualquiera de los clips que generes",
             ))
-            .child(button(
+            .child(button_with_key(
                 "open-video",
                 "Abrir un video…",
+                Some(OPEN_KEY),
                 true,
                 !e.loading,
                 cx.listener(|this, _, _, cx| this.pick_file(Pick::Video, cx)),
-            ))
+            ));
+        div()
+            .size_full()
+            .p(px(self.screen.padding()))
+            .child(area)
             .into_any_element()
     }
 
@@ -686,22 +738,32 @@ impl MainWindow {
             return self.empty_editor(cx);
         }
         let view = cx.entity();
-        div()
+        let preview = self.preview_panel(&view, cx);
+        let options = div()
             .size_full()
             .flex()
-            .gap_4()
-            .child(self.preview_panel(&view, cx))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(380.))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(self.options_panel(&view, cx))
-                    .child(self.export_panel(cx)),
-            )
-            .into_any_element()
+            .flex_col()
+            .child(self.options_panel(&view, cx))
+            .child(self.export_panel(cx))
+            .into_any_element();
+        // A tall and narrow window shows the video above its options.
+        if !self.screen.split() && self.screen.height >= 720. {
+            return div()
+                .size_full()
+                .p(px(self.screen.padding()))
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(div().h(relative(0.46)).flex_shrink_0().child(preview))
+                .child(div().flex_1().min_h_0().child(options))
+                .into_any_element();
+        }
+        self.panes(
+            ["Video", "Ajustes"],
+            [preview, options],
+            Side::Second,
+            0.4,
+            cx,
+        )
     }
 }

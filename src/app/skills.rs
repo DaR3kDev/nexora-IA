@@ -3,17 +3,21 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use anyhow::Result;
-use nexora_ui::{Action, Bindings, RepositoryItem, SkillItem, SkillsState, Ui};
+use anyhow::{Context, Result, ensure};
+use nexora_ui::{Action, Bindings, RepositoryItem, SkillItem, SkillsState, Toast, Ui};
 
 use crate::ai::assistant;
+use crate::ai::providers::{self, ProviderKind};
 use crate::ai::skills::{self, Skill, github};
+use crate::ai::taste::{self, Example, Verdict};
+use crate::app::notice;
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::diagnostics;
 use crate::infra::home::{self, Settings};
+use crate::video::recipe;
 
-const NEW_BODY: &str =
-    "## Qué momentos buscar\n\n- \n\n## Cómo titularlos\n\n- \n\n## Qué evitar\n\n- ";
+const NEW_BODY: &str = "## 1. Qué momentos buscar\n\n- \n\n## 2. Dónde empezar\n\n- \n\n\
+     ## 3. Dónde terminar\n\n- \n\n## 4. Cómo titularlo\n\n- \n\n## 5. Qué dejar fuera\n\n- ";
 
 /// The skills in use, for a clip job or the assistant.
 pub fn active(settings: &Settings) -> Vec<Skill> {
@@ -55,59 +59,116 @@ fn refresh(session: &Shared, ui: &Ui, select: Option<String>) {
     });
 }
 
-fn report(ui: &Ui, result: Result<String>) {
-    let (failed, status) = match result {
-        Ok(text) => (false, text),
-        Err(e) => {
-            diagnostics::write(&format!("skills: {e:#}"));
-            (true, format!("{e:#}"))
-        }
-    };
-    ui.update(move |st| {
-        st.skills.busy = false;
-        st.skills.failed = failed;
-        st.skills.status = status;
-    });
+fn trouble(title: &str, e: &anyhow::Error) -> Toast {
+    diagnostics::write(&format!("skills: {e:#}"));
+    notice::failed(title, e)
 }
 
-/// Runs a GitHub request away from the window's thread.
+fn tell(ui: &Ui, toast: Toast) {
+    ui.update(move |st| st.toast(toast));
+}
+
+/// Runs a request away from the window's thread. What it returns is the next step, shown
+/// on the page; `title` is for the notice if it fails.
 fn online(
     ui: &Ui,
     status: &'static str,
+    title: &'static str,
     work: impl FnOnce(&Ui) -> Result<String> + Send + 'static,
 ) {
     ui.update(move |st| {
         st.skills.busy = true;
-        st.skills.failed = false;
         st.skills.status = status.into();
     });
     let ui = ui.clone();
     thread::spawn(move || {
         let result = work(&ui);
-        report(&ui, result);
+        ui.update(move |st| {
+            st.skills.busy = false;
+            st.skills.status.clear();
+            match result {
+                Ok(next) => st.skills.status = next,
+                Err(e) => st.toast(trouble(title, &e)),
+            }
+        });
     });
+}
+
+pub fn show_learned(ui: &Ui, all: &[Example]) {
+    let learned = taste::count(all);
+    ui.update(move |st| st.skills.learned = learned);
+}
+
+/// The AI rewrites a skill with what the user thought of the clips. It is only shown:
+/// saving it is up to the user.
+fn improve(session: &Shared, item: SkillItem, ui: &Ui) {
+    let (ai, niche, running) = {
+        let s = session.guard();
+        (
+            providers::active(&s.settings, s.profile.as_ref()),
+            s.settings.niche.clone(),
+            s.running,
+        )
+    };
+    let session = session.clone();
+    online(
+        ui,
+        "La IA está mejorando la skill…",
+        "No se pudo mejorar la skill",
+        move |ui| {
+            let local = ai.kind == ProviderKind::Ollama;
+            ensure!(
+                !(local && running),
+                "La IA local está ocupada creando clips. Espera a que termine"
+            );
+            let learned = taste::guide(&taste::load(&home::taste_file()), &niche, 4000);
+            let answer = providers::complete(
+                &ai,
+                &skills::improve_prompt(&item.name, &item.body, &niche, learned.as_deref()),
+                crate::ai::usage::Area::Texts,
+            );
+            if local {
+                assistant::release_local_model(&session);
+            }
+            let body = skills::improved(
+                &answer
+                    .context("La IA no respondió. Revisa la página «IA» con «Probar conexión»")?,
+            )?;
+            ui.update(move |st| st.skills.proposal = Some((item.id, body)));
+            tell(
+                ui,
+                Toast::done("Propuesta lista").text("Léela y pulsa «Guardar» si te gusta"),
+            );
+            Ok(String::new())
+        },
+    );
 }
 
 type Found = Arc<Mutex<Vec<github::Remote>>>;
 
 fn open_repository(name: String, found: &Found, ui: &Ui) {
     let found = found.clone();
-    online(ui, "Leyendo el repositorio…", move |ui| {
-        let list = github::list(&name)?;
-        let names: Vec<String> = list.iter().map(|r| r.name.clone()).collect();
-        let count = names.len();
-        *found.guard() = list;
-        ui.update(move |st: &mut nexora_ui::AppState| {
-            let state: &mut SkillsState = &mut st.skills;
-            state.repository = Some(name);
-            state.remote = names;
-        });
-        Ok(match count {
-            0 => "Ese repositorio no tiene skills (archivos SKILL.md).".into(),
-            1 => "1 skill disponible.".into(),
-            n => format!("{n} skills disponibles."),
-        })
-    });
+    online(
+        ui,
+        "Leyendo el repositorio…",
+        "No se pudo leer el repositorio",
+        move |ui| {
+            let list = github::list(&name)?;
+            let names: Vec<String> = list.iter().map(|r| r.name.clone()).collect();
+            let count = names.len();
+            *found.guard() = list;
+            ui.update(move |st: &mut nexora_ui::AppState| {
+                let state: &mut SkillsState = &mut st.skills;
+                state.repository = Some(name);
+                state.remote = names;
+            });
+            Ok(match count {
+                0 => "Ese repositorio no tiene skills (archivos SKILL.md).".into(),
+                1 => "1 skill disponible.".into(),
+                n => format!("{n} skills disponibles."),
+            })
+        },
+    );
 }
 
 /// Turns a skill on or off and tells the assistant.
@@ -123,21 +184,32 @@ fn set_active(session: &Shared, id: &str, on: bool) {
 pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
     {
         let mut s = session.guard();
-        if !s.settings.base_skill {
-            match skills::install_base(&home::skills_dir()) {
+        for (id, done) in [
+            (skills::BASE_ID, s.settings.base_skill),
+            (skills::STREAMS_ID, s.settings.streams_skill),
+        ] {
+            if done {
+                continue;
+            }
+            match skills::install(&home::skills_dir(), id) {
                 Ok(()) => {
-                    s.settings.base_skill = true;
-                    s.settings.skills.push(skills::BASE_ID.into());
+                    s.settings.skills.retain(|other| other != id);
+                    s.settings.skills.push(id.into());
+                    match id {
+                        skills::BASE_ID => s.settings.base_skill = true,
+                        _ => s.settings.streams_skill = true,
+                    }
                     save_settings(&s.settings);
                 }
-                Err(e) => diagnostics::write(&format!("no se instaló la skill base: {e:#}")),
+                Err(e) => diagnostics::write(&format!("no se instaló la skill {id}: {e:#}")),
             }
         }
     }
     refresh(&session, ui, None);
+    show_learned(ui, &taste::load(&home::taste_file()));
 
     let found = Found::default();
-    bindings.on(move |action, _, ui| {
+    bindings.on(move |action, state, ui| {
         let dir = home::skills_dir();
         match action {
             Action::NewSkill => {
@@ -148,11 +220,9 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     ..Default::default()
                 };
                 match skills::save(&dir, &skill) {
-                    Ok(id) => {
-                        refresh(&session, ui, Some(id));
-                        report(ui, Ok("Skill creada. Escríbela a la derecha.".into()));
-                    }
-                    Err(e) => report(ui, Err(e)),
+                    // It opens at the right, ready to be written.
+                    Ok(id) => refresh(&session, ui, Some(id)),
+                    Err(e) => tell(ui, trouble("No se pudo crear la skill", &e)),
                 }
             }
             Action::SaveSkill(item) => {
@@ -168,7 +238,49 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                 let result = skills::save(&dir, &skill);
                 refresh(&session, ui, None);
                 assistant::reset(&session);
-                report(ui, result.map(|_| format!("«{}» guardada.", skill.name)));
+                tell(
+                    ui,
+                    match result {
+                        Ok(_) => Toast::done(format!("«{}» guardada", skill.name)),
+                        Err(e) => trouble("No se pudo guardar la skill", &e),
+                    },
+                );
+            }
+            Action::ImproveSkill(item) => {
+                if !state.skills.busy {
+                    improve(&session, item.clone(), ui);
+                }
+            }
+            Action::RateClip { clip, answer } => {
+                let result = state.studio.results.iter().find(|r| &r.path == clip);
+                let example = result.zip(*answer).map(|(r, (liked, reason))| Example {
+                    clip: clip.clone(),
+                    title: r.title.clone(),
+                    text: recipe::spoken(&home::edits_dir(), clip),
+                    niche: session.guard().settings.niche.clone(),
+                    verdict: Verdict::new(liked, reason),
+                });
+                match taste::answer(&home::taste_file(), clip, example) {
+                    Ok(all) => show_learned(ui, &all),
+                    Err(e) => diagnostics::write(&format!("no se guardó la respuesta: {e:#}")),
+                }
+                let (clip, answer) = (clip.clone(), *answer);
+                ui.update(move |st| {
+                    if let Some(r) = st.studio.results.iter_mut().find(|r| r.path == clip) {
+                        r.answer = answer;
+                    }
+                });
+            }
+            Action::ForgetTaste => {
+                let _ = std::fs::remove_file(home::taste_file());
+                show_learned(ui, &[]);
+                ui.update(|st| {
+                    st.studio.results.iter_mut().for_each(|r| r.answer = None);
+                });
+                tell(
+                    ui,
+                    Toast::done("Olvidado").text("La IA vuelve a guiarse solo por tus skills"),
+                );
             }
             Action::DeleteSkill(id) => {
                 let result = skills::delete(&dir, id);
@@ -177,20 +289,18 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     assistant::reset(&session);
                 }
                 refresh(&session, ui, None);
-                report(ui, result.map(|()| "Skill eliminada.".into()));
+                tell(
+                    ui,
+                    match result {
+                        Ok(()) => Toast::done("Skill eliminada"),
+                        Err(e) => trouble("No se pudo eliminar la skill", &e),
+                    },
+                );
             }
             Action::SetSkillActive(id, on) => {
                 set_active(&session, id, *on);
                 assistant::reset(&session);
                 refresh(&session, ui, None);
-                report(
-                    ui,
-                    Ok(if *on {
-                        "Activada: la IA la seguirá en los próximos clips.".into()
-                    } else {
-                        "Desactivada.".into()
-                    }),
-                );
             }
             Action::SetNiche(text) => {
                 // Saved to disk with the next job or option change.
@@ -201,7 +311,7 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     open_repository(name, &found, ui);
                 } else {
                     let text = text.clone();
-                    online(ui, "Buscando en GitHub…", move |ui| {
+                    online(ui, "Buscando en GitHub…", "No se pudo buscar en GitHub", move |ui| {
                         let list = github::search(&text)?;
                         let count = list.len();
                         let list: Vec<RepositoryItem> = list
@@ -229,14 +339,16 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     return true;
                 };
                 let session = session.clone();
-                online(ui, "Descargando…", move |ui| {
+                online(ui, "Descargando…", "No se pudo descargar la skill", move |ui| {
                     let skill = github::fetch(&remote)?;
                     let id = skills::save(&home::skills_dir(), &skill)?;
                     refresh(&session, ui, Some(id));
-                    Ok(format!(
-                        "«{}» descargada y apagada. Léela a la derecha antes de activarla.",
-                        skill.name
-                    ))
+                    tell(
+                        ui,
+                        Toast::done(format!("«{}» descargada", skill.name))
+                            .text("Está apagada: léela antes de activarla"),
+                    );
+                    Ok(String::new())
                 });
             }
             _ => return false,

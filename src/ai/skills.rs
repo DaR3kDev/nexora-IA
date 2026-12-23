@@ -12,9 +12,11 @@ use crate::infra::fsx;
 
 pub mod github;
 
-/// The skill that comes with the app.
+/// The skills that come with the app.
 pub const BASE_ID: &str = "viral-niche-benchmarks";
 const BASE: &str = include_str!("skills/viral-niche-benchmarks.md");
+pub const STREAMS_ID: &str = "clips-de-directos";
+const STREAMS: &str = include_str!("skills/clips-de-directos.md");
 /// Front-matter key with the page a skill was downloaded from.
 const SOURCE: &str = "nexora-source";
 
@@ -187,12 +189,82 @@ pub fn delete(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Writes the app's own skill the first time.
-pub fn install_base(dir: &Path) -> Result<()> {
-    if !file(dir, BASE_ID).exists() {
-        fsx::atomic_write(&file(dir, BASE_ID), BASE.as_bytes())?;
+/// Writes one of the app's own skills the first time.
+pub fn install(dir: &Path, id: &str) -> Result<()> {
+    let text = if id == STREAMS_ID { STREAMS } else { BASE };
+    if !file(dir, id).exists() {
+        fsx::atomic_write(&file(dir, id), text.as_bytes())?;
     }
     Ok(())
+}
+
+/// The lines of a skill that help to pick clips: the part that tells a program when to
+/// load the skill only takes room from the rest.
+fn useful(body: &str) -> Vec<&str> {
+    let mut skipping = None;
+    body.lines()
+        .filter(|line| {
+            let level = line.chars().take_while(|c| *c == '#').count();
+            if level > 0 && skipping.is_none_or(|open| level <= open) {
+                let title = line[level..].trim().to_lowercase();
+                let when = ["cuándo usar", "cuando usar", "when to use"];
+                skipping = when.iter().any(|w| title.starts_with(w)).then_some(level);
+            }
+            skipping.is_none() && !line.trim().is_empty()
+        })
+        .collect()
+}
+
+/// Shares `room` among texts: the short ones go whole and the long ones split the rest.
+fn shares(lengths: &[usize], room: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| lengths[i]);
+    let (mut out, mut left) = (vec![0; lengths.len()], room);
+    for (done, i) in order.into_iter().enumerate() {
+        out[i] = lengths[i].min(left / (lengths.len() - done));
+        left -= out[i];
+    }
+    out
+}
+
+/// Asks for a better version of a skill, from its text and what the user thought of clips.
+pub fn improve_prompt(name: &str, body: &str, niche: &str, learned: Option<&str>) -> String {
+    let niche = match niche.trim() {
+        "" => String::new(),
+        niche => format!("El canal es de: {niche}.\n"),
+    };
+    let learned = learned.unwrap_or("Todavía no hay opiniones de clips anteriores.");
+    format!(
+        "Mejora esta guía. La lee una IA que solo ve la transcripción de un video, para elegir \
+         momentos, decidir dónde cortar y poner títulos. No puede ver la imagen ni buscar en internet.\n\
+         {niche}\nGUÍA ACTUAL «{name}»:\n{body}\n{learned}\n\n\
+         Escribe la guía completa de nuevo, en español:\n\
+         - Conserva lo que el usuario ya pide; no lo contradigas ni lo quites.\n\
+         - Convierte las opiniones en reglas generales: qué tienen en común los que sirvieron y qué \
+         falló en los otros. No cites esos clips ni sus títulos.\n\
+         - Reglas concretas y cortas, que se puedan comprobar leyendo el texto. Nada de cifras inventadas.\n\
+         - Cinco apartados con ## : 1. Qué momentos buscar, 2. Dónde empezar, 3. Dónde terminar, \
+         4. Cómo titularlo, 5. Qué dejar fuera. De 2 a 5 puntos en cada uno; menos de 300 palabras en total.\n\
+         Responde solo con la guía."
+    )
+}
+
+/// The skill in the answer of the AI, without what it says around it.
+pub fn improved(answer: &str) -> Result<String> {
+    // Some models think aloud first.
+    let answer = answer.rsplit("</think>").next().unwrap_or(answer);
+    let start = if answer.starts_with("## ") {
+        Some(0)
+    } else {
+        answer.find("\n## ").map(|i| i + 1)
+    };
+    let text = start.map_or("", |i| &answer[i..]);
+    let text = text.split("\n```").next().unwrap_or(text).trim();
+    ensure!(
+        text.matches("## ").count() >= 3 && text.len() < 8000,
+        "La IA no escribió una guía completa. Prueba otra vez o elige otro modelo en «IA»"
+    );
+    Ok(text.to_string())
 }
 
 /// The part of the question that carries the active skills and the user's niche, in at
@@ -215,11 +287,15 @@ pub fn guide(skills: &[Skill], niche: &str, max_chars: usize) -> Option<String> 
              guía pide buscar referencias, usa patrones generales del nicho como «referencia no \
              verificada en vivo» y no inventes vistas, cifras, títulos ajenos ni enlaces.\n",
         );
-        let share = max_chars / skills.len();
-        for skill in skills {
+        let texts: Vec<Vec<&str>> = skills.iter().map(|s| useful(&s.body)).collect();
+        let lengths: Vec<usize> = texts
+            .iter()
+            .map(|lines| lines.iter().map(|l| l.len() + 1).sum())
+            .collect();
+        let shares = shares(&lengths, max_chars);
+        for ((skill, lines), mut left) in skills.iter().zip(texts).zip(shares) {
             out.push_str(&format!("\n### {}\n", skill.name));
-            let mut left = share;
-            for line in skill.body.lines().filter(|l| !l.trim().is_empty()) {
+            for line in lines {
                 if line.len() + 1 > left {
                     break;
                 }
@@ -246,8 +322,12 @@ mod tests {
                 .starts_with("Investiga y toma como referencia")
         );
         assert!(skill.body.contains("patron_aplicado"));
-        // It fits whole in the question for a small local model.
-        let guide = guide(&[skill], "Minecraft con mods", 3500).unwrap();
+        // Both fit whole in the question for a local model.
+        let streams = parse(STREAMS_ID, STREAMS);
+        assert_eq!(streams.name, STREAMS_ID);
+        let guide = guide(&[skill, streams], "Minecraft con mods", 4800).unwrap();
+        assert!(!guide.contains("Cuándo usarla") && guide.contains("## Pasos"));
+        assert!(guide.contains("quédate con el que tenga mejor final"));
         assert!(guide.contains("Minecraft con mods"));
         assert!(guide.contains("mismo setup visual o narrativo"));
     }
@@ -285,6 +365,23 @@ mod tests {
         assert_eq!(list(&dir).len(), 1);
         assert!(delete(&dir, "..").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_answer_of_the_ai_is_cleaned() {
+        let guide = "## 1. Uno\n- a\n\n## 2. Dos\n- b\n\n## 3. Tres\n- c";
+        let wrapped =
+            format!("<think>## x</think>Claro:\n```markdown\n{guide}\n```\nEspero que sirva");
+        assert_eq!(improved(&wrapped).unwrap(), guide);
+        assert_eq!(improved(guide).unwrap(), guide);
+        assert!(improved("No puedo ayudarte").is_err());
+    }
+
+    #[test]
+    fn short_skills_leave_their_room_to_the_long_ones() {
+        assert_eq!(shares(&[100, 900, 5000], 3000), [100, 900, 2000]);
+        assert_eq!(shares(&[5000, 5000], 3000), [1500, 1500]);
+        assert!(shares(&[], 3000).is_empty());
     }
 
     #[test]

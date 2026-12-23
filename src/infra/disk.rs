@@ -36,6 +36,32 @@ pub fn ensure_free(path: &Path, needed: u64) -> Result<()> {
     Ok(())
 }
 
+/// Fails if the clips, which take about `needed` bytes, do not fit in `dir`.
+pub fn ensure_clips_fit(dir: &Path, needed: u64) -> Result<()> {
+    if let Some(free) = free(&std::path::absolute(dir)?) {
+        ensure!(
+            free >= needed,
+            "No hay espacio para los clips en {}: hacen falta unos {} y quedan {}. Libera espacio \
+             o elige otra carpeta de salida",
+            dir.display(),
+            gigabytes(needed),
+            gigabytes(free)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clips_that_do_not_fit_are_refused() {
+    let here = std::env::temp_dir();
+    if free(&here).is_none() {
+        return;
+    }
+    assert!(ensure_clips_fit(&here, 1).is_ok());
+    let error = ensure_clips_fit(&here, u64::MAX).unwrap_err().to_string();
+    assert!(error.contains("otra carpeta"), "{error}");
+}
+
 #[test]
 fn a_huge_download_is_refused() {
     let here = std::env::temp_dir();

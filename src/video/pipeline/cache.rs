@@ -17,6 +17,13 @@ const KEEP: usize = 50;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Transcript {
     pub blocks: Vec<Vec<Segment>>,
+    /// Loudness of each second of every block; missing in the oldest files.
+    #[serde(default)]
+    pub loudness: Vec<Vec<f32>>,
+    /// Language of every few seconds of each block (see `voices`); missing in the oldest
+    /// files, and without a card.
+    #[serde(default)]
+    pub languages: Vec<Vec<String>>,
 }
 
 /// What a transcript depends on: change any of it and it is made again.
@@ -34,7 +41,7 @@ impl Key<'_> {
         let info = path.metadata().ok()?;
         let modified = info.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         let text = format!(
-            "v1\n{}\n{}\n{}\n{}\n{}\n{}",
+            "v2\n{}\n{}\n{}\n{}\n{}\n{}",
             path.display(),
             info.len(),
             modified.as_nanos(),
@@ -96,11 +103,14 @@ mod tests {
             start: 0.0,
             end: 2.0,
             text: "¿Qué tal?".into(),
+            words: vec![0.0, 0.7],
+            ..Default::default()
         }]];
         save(
             &before,
             &Transcript {
                 blocks: blocks.clone(),
+                ..Default::default()
             },
         );
         assert_eq!(load(&file("es")).blocks, blocks);

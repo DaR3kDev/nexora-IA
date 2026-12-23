@@ -9,16 +9,17 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
+use nexora_ui::TextLook;
 
+use crate::infra::home;
 use crate::infra::process::{command, is_cancelled, run};
 use crate::video::editor::{Layout, reframe};
 use crate::video::media::{self, encoder::EncoderConfig};
-use crate::video::subtitles::{self, Cue, Style};
+use crate::video::quality::{Quality, even};
+use crate::video::subtitles::{self, Cue, Style, look};
 
-pub const PREVIEW_FPS: u32 = 24;
+pub const PREVIEW_FPS: u32 = 30;
 pub const PREVIEW_RATE: u32 = 48_000;
-/// The preview fits in this box.
-const PREVIEW_BOX: (f64, f64) = (960.0, 720.0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
@@ -39,10 +40,14 @@ pub struct Composition {
     pub start: f64,
     pub end: f64,
     pub layout: Layout,
+    pub quality: Quality,
+    /// Pixels of the screen the preview fills: with fewer it looks blurry, more are wasted.
+    pub screen: (u32, u32),
     /// Lines in source time; empty = no subtitles.
     pub cues: Vec<Cue>,
     pub text_size: usize,
     pub text_position: usize,
+    pub look: TextLook,
     /// Volume of the video itself (1.0 = as recorded).
     pub voice: f32,
     /// Repeated until the clip ends.
@@ -54,30 +59,30 @@ fn arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn even(value: f64) -> u32 {
-    ((value / 2.0).round() as u32 * 2).max(2)
-}
-
 impl Composition {
     pub fn length(&self) -> f64 {
         (self.end - self.start).max(0.1)
     }
 
     fn style(&self) -> Style {
-        Style::new(self.layout, self.frame).adjusted(self.text_size, self.text_position)
+        Style::new(self.layout, self.frame)
+            .following(self.look.follow)
+            .adjusted(self.text_size, self.text_position)
     }
 
-    /// Size of the exported video (H.264 needs even numbers).
+    /// Size of the exported video.
     fn size(&self) -> (u32, u32) {
-        let style = self.style();
-        (even(style.width as f64), even(style.height as f64))
+        self.quality.size(self.layout, self.frame)
     }
 
     pub fn preview_size(&self) -> (u32, u32) {
         let (w, h) = self.size();
         let (w, h) = (w as f64, h as f64);
-        let scale = (PREVIEW_BOX.0 / w).min(PREVIEW_BOX.1 / h).min(1.0);
-        (even(w * scale), even(h * scale))
+        let scale = (self.screen.0 as f64 / w)
+            .min(self.screen.1 as f64 / h)
+            .min(1.0);
+        let side = |side: f64| (side * scale).round().max(2.0) as u32;
+        (side(w), side(h))
     }
 
     /// The subtitles seen from `from` seconds into the clip.
@@ -88,17 +93,20 @@ impl Composition {
             .filter(|c| c.is_inside(self.start, self.end) && !c.text.trim().is_empty())
             .cloned()
             .collect();
-        (!cues.is_empty()).then(|| subtitles::render(&cues, self.start + from, self.style()))
+        (!cues.is_empty())
+            .then(|| subtitles::render(&cues, self.start + from, self.style(), &self.look))
     }
 
-    /// Writes the subtitles in `dir` and returns the file name for the filter.
-    fn write_ass(&self, from: f64, dir: &Path) -> Result<Option<&'static str>> {
+    /// Writes the subtitles in `dir` and returns the filter that draws them.
+    fn write_ass(&self, from: f64, dir: &Path) -> Result<Option<String>> {
         std::fs::create_dir_all(dir)?;
         let Some(text) = self.ass(from) else {
             return Ok(None);
         };
-        std::fs::write(dir.join("edicion.ass"), text)?;
-        Ok(Some("edicion.ass"))
+        look::place(&home::fonts_dir(), &self.look.font, dir)?;
+        let file = dir.join("edicion.ass");
+        std::fs::write(&file, text)?;
+        Ok(Some(look::filter(&file)))
     }
 
     fn source_input(&self, from: f64) -> Vec<String> {
@@ -113,11 +121,9 @@ impl Composition {
     }
 
     /// From input 0 (and the picture) to `[v]`.
-    fn video_graph(&self, (w, h): (u32, u32), picture: usize, ass: Option<&str>) -> String {
-        let mut graph = format!(
-            "[0:v]{},scale={w}:{h},setsar=1",
-            reframe(self.layout, false)
-        );
+    fn video_graph(&self, size: (u32, u32), picture: usize, ass: Option<&str>) -> String {
+        let w = size.0;
+        let mut graph = format!("[0:v]{},setsar=1", reframe(self.layout, size));
         if let Some(p) = &self.picture {
             let width = even(w as f64 * p.width);
             let margin = w / 25;
@@ -132,8 +138,8 @@ impl Composition {
                 "[base];[{picture}:v]scale={width}:-2,format=rgba[logo];[base][logo]overlay={x}:{y}"
             ));
         }
-        if let Some(file) = ass {
-            graph.push_str(&format!(",ass={file}"));
+        if let Some(draw) = ass {
+            graph.push_str(&format!(",{draw}"));
         }
         graph.push_str("[v]");
         graph
@@ -193,7 +199,7 @@ impl Composition {
             "-filter_complex".into(),
             format!(
                 "{};[v]fps={PREVIEW_FPS},format=bgra[out]",
-                self.video_graph(self.preview_size(), 1, ass)
+                self.video_graph(self.preview_size(), 1, ass.as_deref())
             ),
             "-map".into(),
             "[out]".into(),
@@ -259,7 +265,7 @@ impl Composition {
             "-t".into(),
             format!("{:.3}", self.length()),
         ]);
-        a.extend(enc.video_args());
+        a.extend(enc.video_args(self.size()));
         a.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
         a.push(arg(out));
         a
@@ -277,7 +283,8 @@ impl Composition {
         let ffmpeg = std::path::absolute(media::ffmpeg()?)?;
         let attempt = |enc: &EncoderConfig| {
             let mut cmd = command(&ffmpeg);
-            cmd.args(self.export_args(enc, ass, out)).current_dir(dir);
+            cmd.args(self.export_args(enc, ass.as_deref(), out))
+                .current_dir(dir);
             run(cmd, "ffmpeg (exportar)", cancel, false).map(|_| ())
         };
         match attempt(enc) {
@@ -306,13 +313,17 @@ mod tests {
             start: 10.0,
             end: 40.0,
             layout: Layout::Vertical,
+            quality: Quality::Auto,
+            screen: (960, 720),
             cues: vec![Cue {
                 start: 12.0,
                 end: 14.0,
                 text: "Hola".into(),
+                words: Vec::new(),
             }],
             text_size: 1,
             text_position: 0,
+            look: TextLook::plain(),
             voice: 1.0,
             music: None,
             picture: None,
@@ -325,7 +336,7 @@ mod tests {
             x264_preset: "fast",
             threads: 0,
         };
-        c.export_args(&enc, Some("edicion.ass"), Path::new("out.mp4"))
+        c.export_args(&enc, Some("ass=edicion.ass"), Path::new("out.mp4"))
             .join(" ")
     }
 
@@ -333,7 +344,15 @@ mod tests {
     fn sizes_are_even_and_fit_the_preview() {
         let mut c = composition();
         assert_eq!(c.size(), (1080, 1920));
-        assert_eq!(c.preview_size(), (406, 720));
+        assert_eq!(c.preview_size(), (405, 720));
+        // Pixel by pixel on a large screen, never larger than the video itself.
+        c.screen = (1500, 1111);
+        assert_eq!(c.preview_size(), (625, 1111));
+        c.screen = (9000, 9000);
+        assert_eq!(c.preview_size(), (1080, 1920));
+        c.quality = Quality::FourK;
+        assert_eq!(c.size(), (2160, 3840));
+        c.screen = (960, 720);
         c.layout = Layout::Original;
         assert_eq!(c.size().0 % 2, 0);
         assert_eq!(c.preview_size().0, 960);

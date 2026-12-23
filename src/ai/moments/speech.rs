@@ -83,9 +83,73 @@ pub fn snap(moment: Moment, segments: &[Segment], d: Durations) -> Moment {
     }
 }
 
+/// Whether a moment is mostly the game talking: nobody follows a streamer for that.
+pub fn is_game(moment: &Moment, segments: &[Segment]) -> bool {
+    const SHARE: f64 = 0.4;
+    let talk = |game: bool| -> f64 {
+        segments
+            .iter()
+            .filter(|s| s.game == game)
+            .map(|s| (s.end.min(moment.end) - s.start.max(moment.start)).max(0.0))
+            .sum()
+    };
+    let game = talk(true);
+    game > 0.0 && game >= SHARE * (game + talk(false))
+}
+
+/// Letters of what was said right before a stretch.
+const BEFORE: usize = 700;
+
+/// The last words before `start`, without times so that they are not picked.
+pub fn before(segments: &[Segment], start: f64) -> String {
+    let mut parts = Vec::new();
+    let mut used = 0;
+    for s in segments.iter().rev().filter(|s| s.end <= start && !s.game) {
+        // After a long silence it is another scene.
+        if used + s.text.len() > BEFORE || start - s.end > 120.0 {
+            break;
+        }
+        used += s.text.len();
+        parts.push(s.text.trim());
+    }
+    parts.reverse();
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_came_before_ends_where_the_stretch_begins() {
+        let talk: Vec<Segment> = (0..200)
+            .map(|i| {
+                seg(
+                    i as f64 * 3.0,
+                    i as f64 * 3.0 + 3.0,
+                    &format!("frase número {i}"),
+                )
+            })
+            .collect();
+        let text = before(&talk, 300.0);
+        assert!(text.ends_with("frase número 99"));
+        assert!(text.len() <= BEFORE + 40 && !text.contains("número 100"));
+        assert_eq!(before(&talk, 0.0), "");
+        assert_eq!(before(&talk[..10], 900.0), "");
+    }
+
+    #[test]
+    fn a_cutscene_is_not_a_moment() {
+        let mut talk: Vec<Segment> = (0..10)
+            .map(|i| seg(i as f64 * 3.0, i as f64 * 3.0 + 3.0, "algo"))
+            .collect();
+        assert!(!is_game(&moment(0.0, 30.0), &talk));
+        talk[4..].iter_mut().for_each(|s| s.game = true);
+        assert!(is_game(&moment(0.0, 30.0), &talk));
+        // A reaction with a line of the game in it is fine.
+        assert!(!is_game(&moment(0.0, 15.0), &talk));
+        assert_eq!(windows(&talk[4..], 1000).len(), 0);
+    }
 
     const D: Durations = Durations {
         min: 20.0,
@@ -98,6 +162,7 @@ mod tests {
             start,
             end,
             text: text.into(),
+            ..Default::default()
         }
     }
 
@@ -106,6 +171,7 @@ mod tests {
             start,
             end,
             title: "t".into(),
+            score: None,
             notes: Default::default(),
         }
     }

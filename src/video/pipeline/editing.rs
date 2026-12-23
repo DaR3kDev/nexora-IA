@@ -4,17 +4,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
+use nexora_ui::clock;
 
 use super::{ClipInfo, Emitter, Event, Job};
 use crate::ai::moments::Moment;
 use crate::ai::whisper::Segment;
 use crate::infra::fsx::{self, TempDir};
-use crate::infra::home;
 use crate::infra::process::check;
+use crate::infra::{disk, home};
 use crate::video::editor::{self, CutRequest, Layout};
+use crate::video::history::{self, Past};
 use crate::video::media::{self, encoder::EncoderConfig};
 use crate::video::recipe::{self, Recipe};
+use crate::video::subtitles::look::{self, Look};
 use crate::video::subtitles::{self, Style};
+
+/// Of a clip in 1080p, rather high. Larger ones grow with their pixels.
+const BYTES_PER_SEC: f64 = 2.5e6;
 
 pub struct Edited {
     pub clips: Vec<PathBuf>,
@@ -48,9 +54,32 @@ pub fn run(
         encoder,
     } = *editing;
     let total_clips: usize = moments.iter().map(Vec::len).sum();
-    out.log(format!(
-        "=== FASE 3/3: Editando {total_clips} clip(s) con FFmpeg ==="
-    ));
+    out.step(format!("Cortar los clips · {total_clips}"));
+    let frames = job
+        .videos
+        .iter()
+        .map(|video| media::frame_size(video))
+        .collect::<Result<Vec<_>>>()?;
+    let mut sizes: Vec<_> = frames
+        .iter()
+        .map(|frame| job.quality.size(layout, *frame))
+        .collect();
+    if job.montage {
+        // Clips can only be joined if all have the same size.
+        let largest = sizes.iter().copied().max().unwrap_or_default();
+        sizes.fill(largest);
+    }
+    let bytes: f64 = moments
+        .iter()
+        .zip(&sizes)
+        .map(|(moments, (w, h))| {
+            let secs: f64 = moments.iter().map(|m| m.end - m.start).sum();
+            secs * BYTES_PER_SEC * (*w as f64 * *h as f64) / (1920.0 * 1080.0)
+        })
+        .sum();
+    // The montage is another copy of every clip.
+    let copies = if job.montage { 2.0 } else { 1.0 };
+    disk::ensure_clips_fit(output_dir, (bytes * copies) as u64)?;
     let mut encoder = encoder.clone();
     let mut clips = Vec::new();
     let mut made = 0;
@@ -64,36 +93,37 @@ pub fn run(
             }
             supported
         };
+    if subtitles {
+        look::place(&home::fonts_dir(), &job.look.font, &temp.path)?;
+    }
     for (index, video) in job.videos.iter().enumerate() {
+        (out.emit)(Event::Video(index));
         let folder = if multiple {
             output_dir.join(stem(video))
         } else {
             output_dir.to_path_buf()
         };
         let has_audio = !job.montage || media::has_audio(video);
-        let style = subtitles
-            .then(|| media::frame_size(video).map(|size| Style::new(layout, size)))
-            .transpose()?;
+        let style = subtitles.then(|| Style::new(layout, frames[index]));
         for (n, moment) in moments[index].iter().enumerate() {
             check(cancel)?;
-            let file = folder.join(format!(
+            let file = fsx::free_path(&folder.join(format!(
                 "{:02}_{}.mp4",
                 n + 1,
                 fsx::sanitize_file_name(&moment.title)
-            ));
+            )));
             out.progress(
                 2,
                 made,
                 total_clips,
-                format!("Editando clip {}/{}", made + 1, total_clips),
+                format!("Cortando el clip {} de {total_clips}", made + 1),
             );
             out.log(format!(
-                "[{}/{}] {} ({:.1}s - {:.1}s)",
+                "Clip {} de {total_clips}: {} ({} a {})",
                 made + 1,
-                total_clips,
                 moment.title,
-                moment.start,
-                moment.end
+                clock(moment.start),
+                clock(moment.end)
             ));
             let text = style.and_then(|style| {
                 subtitles::ass(
@@ -101,6 +131,7 @@ pub fn run(
                     (moment.start, moment.end),
                     editor::clip_start(moment.start),
                     style,
+                    &job.look,
                 )
             });
             let ass = match text {
@@ -117,15 +148,21 @@ pub fn run(
                 end: moment.end,
                 out: &file,
                 layout,
+                size: sizes[index],
                 normalize: job.montage,
                 source_has_audio: has_audio,
                 subtitles: ass.as_deref(),
             };
-            encoder = editor::cut(&request, &encoder, cancel)?;
+            // The name was free: what is there after a failure is half a clip.
+            encoder = editor::cut(&request, &encoder, cancel).inspect_err(|_| {
+                let _ = std::fs::remove_file(&file);
+            })?;
             // Only a convenience for the editor: the clip is already made.
             let (layout_index, camera) = layout.to_index();
             let start = editor::clip_start(moment.start);
             let end = moment.end + editor::MARGIN;
+            let segments = recipe::nearby(&transcripts[index], start, end);
+            let words = recipe::spoken_in(&segments, start, end);
             let saved = std::path::absolute(video)
                 .map_err(anyhow::Error::from)
                 .and_then(|source| {
@@ -139,8 +176,10 @@ pub fn run(
                             end,
                             layout: layout_index,
                             camera,
+                            quality: job.quality.to_index(),
                             subtitles: job.subtitles,
-                            segments: recipe::nearby(&transcripts[index], start, end),
+                            look: Look::from(&job.look),
+                            segments,
                         },
                     )
                 });
@@ -149,16 +188,21 @@ pub fn run(
                     "no se guardó la receta del clip: {e:#}"
                 ));
             }
-            (out.emit)(Event::Clip(ClipInfo {
-                path: file.clone(),
-                title: moment.title.clone(),
-                source: video
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                secs: moment.end - moment.start,
-                note: moment.notes.summary(),
-            }));
+            made_one(
+                out,
+                words,
+                ClipInfo {
+                    path: file.clone(),
+                    title: moment.title.clone(),
+                    source: video
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    secs: moment.end - moment.start,
+                    score: moment.score,
+                    note: moment.notes.summary(),
+                },
+            );
             total_secs += moment.end - moment.start;
             clips.push(file);
             made += 1;
@@ -166,21 +210,28 @@ pub fn run(
     }
 
     let montage = if job.montage && clips.len() > 1 {
-        let file = output_dir.join("montaje_final.mp4");
+        let file = fsx::free_path(&output_dir.join("montaje_final.mp4"));
         out.progress(2, made, total_clips, "Uniendo clips en el montaje…");
         out.log(format!(
             "Uniendo {} clips en {}",
             clips.len(),
             file.display()
         ));
-        editor::montage(&clips, &file, cancel)?;
-        (out.emit)(Event::Clip(ClipInfo {
-            path: file.clone(),
-            title: "Montaje final".into(),
-            source: "Todos los videos".into(),
-            secs: total_secs,
-            note: String::new(),
-        }));
+        editor::montage(&clips, &file, cancel).inspect_err(|_| {
+            let _ = std::fs::remove_file(&file);
+        })?;
+        made_one(
+            out,
+            String::new(),
+            ClipInfo {
+                path: file.clone(),
+                title: "Montaje final".into(),
+                source: "Todos los videos".into(),
+                secs: total_secs,
+                score: None,
+                note: String::new(),
+            },
+        );
         Some(file)
     } else {
         None
@@ -190,6 +241,24 @@ pub fn run(
         montage,
         encoder,
     })
+}
+
+/// Tells that a clip is ready and keeps it in the history.
+fn made_one(out: &Emitter, words: String, clip: ClipInfo) {
+    history::add(
+        &home::history_file(),
+        Past {
+            path: clip.path.clone(),
+            title: clip.title.clone(),
+            source: clip.source.clone(),
+            secs: clip.secs,
+            score: clip.score,
+            note: clip.note.clone(),
+            words,
+            made: history::now(),
+        },
+    );
+    (out.emit)(Event::Clip(clip));
 }
 
 fn stem(path: &Path) -> String {

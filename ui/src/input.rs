@@ -56,6 +56,7 @@ pub struct TextInput {
     masked: bool,
     /// Several lines, for long texts; Enter starts a new one.
     multiline: bool,
+    bare: bool,
     area: Option<AreaLayout>,
     scroll: ScrollHandle,
     follow_cursor: bool,
@@ -135,7 +136,7 @@ pub fn bind_keys(cx: &mut App) {
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             content: SharedString::default(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -146,6 +147,7 @@ impl TextInput {
             is_selecting: false,
             masked: false,
             multiline: false,
+            bare: false,
             area: None,
             scroll: ScrollHandle::new(),
             follow_cursor: false,
@@ -155,6 +157,12 @@ impl TextInput {
     /// Shows dots instead of the text (API keys). Mouse selection is disabled while masked.
     pub fn masked(mut self, masked: bool) -> Self {
         self.masked = masked;
+        self
+    }
+
+    /// Without a box of its own, for a place that already has one.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -799,7 +807,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x7c5cff55),
+                    rgb(theme::ACCENT).opacity(0.35),
                 )),
                 None,
             )
@@ -855,7 +863,13 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The field being written in has a clearer outline.
+        let border = if self.focus_handle.is_focused(window) {
+            theme::FAINT
+        } else {
+            theme::BORDER
+        };
         div()
             .flex()
             .key_context(if self.multiline {
@@ -889,32 +903,34 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .line_height(px(22.))
-            .text_size(px(14.))
+            .text_sm()
             .text_color(rgb(theme::TEXT))
             .child(if self.multiline {
                 div()
                     .id("text-area")
                     .size_full()
-                    .px(px(10.))
+                    .px_3()
                     .py(px(8.))
                     .rounded_md()
                     .bg(rgb(theme::RAISED))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(border))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(AreaElement { input: cx.entity() })
                     .into_any_element()
             } else {
                 div()
-                    .h(px(22. + 6. * 2.))
+                    .h(gpui::rems(theme::CONTROL_HEIGHT / 16.))
                     .w_full()
-                    .px(px(8.))
+                    .px_3()
                     .py(px(6.))
                     .rounded_md()
-                    .bg(rgb(theme::RAISED))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .when(!self.bare, |d| {
+                        d.bg(rgb(theme::RAISED))
+                            .border_1()
+                            .border_color(rgb(border))
+                    })
                     .overflow_hidden()
                     .child(TextElement { input: cx.entity() })
                     .into_any_element()

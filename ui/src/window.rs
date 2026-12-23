@@ -6,17 +6,20 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
-    ParentElement, QuitMode, Render, RenderImage, ScrollHandle, Styled, Subscription, TaskExt,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, div, px, rgb,
-    size,
+    App, AppContext, Bounds, Context, Entity, ExternalPaths, Focusable, InteractiveElement,
+    IntoElement, KeyBinding, ParentElement, QuitMode, Render, RenderImage, ScrollHandle,
+    SharedString, Styled, Subscription, TaskExt, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
 
+use crate::icons::Icons;
 use crate::input::{Submitted, TextInput};
-use crate::state::{Action, AppState};
+use crate::layout::{CORNER, EDGE, MIN_WINDOW, Screen};
+use crate::state::{Action, AppState, WindowSize};
 use crate::theme;
-use crate::widgets::page_header;
+use crate::widgets::marks;
+use crate::work::WorkTab;
 
 pub type Update = Box<dyn FnOnce(&mut AppState) + Send>;
 type Handler = Box<dyn Fn(&Action, &AppState, &Ui) -> bool>;
@@ -57,6 +60,7 @@ impl Bindings {
 pub(crate) enum Tab {
     Assistant,
     Studio,
+    History,
     Edit,
     Kick,
     Social,
@@ -66,11 +70,12 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 8] = [
+    pub(crate) const ALL: [Tab; 9] = [
         Tab::Assistant,
         Tab::Studio,
         Tab::Kick,
         Tab::Edit,
+        Tab::History,
         Tab::Social,
         Tab::Skills,
         Tab::Providers,
@@ -81,6 +86,7 @@ impl Tab {
         match self {
             Tab::Assistant => "Asistente",
             Tab::Studio => "Crear clips",
+            Tab::History => "Mis clips",
             Tab::Edit => "Editar video",
             Tab::Kick => "Directos de Kick",
             Tab::Social => "Redes",
@@ -90,10 +96,11 @@ impl Tab {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Tab::Assistant => "Asistente",
             Tab::Studio => "Crear clips",
+            Tab::History => "Mis clips",
             Tab::Edit => "Editar video",
             Tab::Kick => "Directos de Kick",
             Tab::Social => "Redes sociales",
@@ -103,20 +110,35 @@ impl Tab {
         }
     }
 
-    fn subtitle(self) -> &'static str {
+    pub(crate) fn subtitle(self) -> &'static str {
         match self {
-            Tab::Assistant => "Dile lo que quieres con tus palabras y lo hace por ti.",
-            Tab::Studio => "Agrega tus videos, elige el formato y genera los clips.",
-            Tab::Edit => "Mira el resultado mientras recortas y agregas textos, música o tu logo.",
-            Tab::Kick => "Trae un directo por su enlace, o sigue a un streamer y recibe sus clips.",
-            Tab::Social => "Vincula tus cuentas y publica tus videos sin salir de Nexora.",
-            Tab::Skills => "Guías que cualquier IA sigue para elegir y titular tus clips.",
-            Tab::Providers => "Elige qué IA usar: local y gratis, o en la nube con tu token.",
-            Tab::Setup => "Lo que detectamos en tu equipo y lo que falta instalar.",
+            Tab::Assistant => "Dile lo que quieres con tus palabras y lo hace por ti",
+            Tab::Studio => "Agrega tus videos, elige el formato y genera los clips",
+            Tab::Edit => "Mira el resultado mientras recortas y agregas textos, música o tu logo",
+            Tab::History => "Todos los clips que has sacado, para verlos, editarlos o publicarlos",
+            Tab::Kick => "Trae un directo por su enlace, o sigue a un streamer y recibe sus clips",
+            Tab::Social => "Vincula tus cuentas y publica tus videos sin salir de Nexora",
+            Tab::Skills => "Guías que cualquier IA sigue para elegir y titular tus clips",
+            Tab::Providers => "Elige qué IA usar y mira cuánto la usas",
+            Tab::Setup => "Lo que detectamos en tu equipo y lo que falta instalar",
         }
     }
 
-    /// `NEXORA_TAB=clips|kick|editar|redes|skills|ia|equipo` opens another tab first (handy for screenshots).
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Tab::Assistant => "assistant",
+            Tab::Studio => "clips",
+            Tab::History => "library",
+            Tab::Edit => "edit",
+            Tab::Kick => "kick",
+            Tab::Social => "social",
+            Tab::Skills => "skills",
+            Tab::Providers => "ai",
+            Tab::Setup => "setup",
+        }
+    }
+
+    /// `NEXORA_TAB=clips|historial|kick|editar|redes|skills|ia|uso|equipo` opens another tab first (handy for screenshots).
     fn from_env() -> Self {
         match std::env::var("NEXORA_TAB")
             .unwrap_or_default()
@@ -125,10 +147,11 @@ impl Tab {
         {
             "clips" | "editor" => Tab::Studio,
             "editar" => Tab::Edit,
+            "historial" => Tab::History,
             "kick" => Tab::Kick,
             "redes" => Tab::Social,
             "skills" => Tab::Skills,
-            "ia" => Tab::Providers,
+            "ia" | "uso" => Tab::Providers,
             "equipo" => Tab::Setup,
             _ => Tab::Assistant,
         }
@@ -138,11 +161,21 @@ impl Tab {
 pub struct MainWindow {
     pub(crate) state: AppState,
     pub(crate) tab: Tab,
-    pub(crate) log_scroll: UniformListScrollHandle,
+    /// Measures of the window, renewed on each draw.
+    pub(crate) screen: Screen,
+    /// Part of the page on screen when both don't fit, and the page it belongs to.
+    pub(crate) pane: usize,
+    pane_of: Tab,
+    pub(crate) log_scroll: ScrollHandle,
     pub(crate) chat_scroll: ScrollHandle,
     pub(crate) assistant_input: Entity<TextInput>,
     pub(crate) key_input: Entity<TextInput>,
+    /// Finds a model, or names one that is not in the list.
     pub(crate) model_input: Entity<TextInput>,
+    pub(crate) models_open: bool,
+    /// 0 the AIs to choose from, 1 what they have used; and the days shown there.
+    pub(crate) ai_page: usize,
+    pub(crate) usage_view: usize,
     pub(crate) url_input: Entity<TextInput>,
     /// Provider whose values are in the editor fields.
     pub(crate) editor_loaded_for: Option<usize>,
@@ -151,13 +184,33 @@ pub struct MainWindow {
     /// Subtitle line being corrected: `cues_version` and index.
     pub(crate) cue_selected: Option<(u64, usize)>,
     pub(crate) cue_input: Entity<TextInput>,
+    /// Moment whose title is in the field, and its picture.
+    pub(crate) review_shown: Option<(u64, usize)>,
+    pub(crate) review_picture: Option<Arc<RenderImage>>,
+    pub(crate) title_input: Entity<TextInput>,
+    /// What is searched in "Mis clips", how many are shown and the list they are from.
+    pub(crate) history_input: Entity<TextInput>,
+    pub(crate) history_count: usize,
+    pub(crate) history_seen: u64,
+    /// Letters of this computer, read when the list is opened.
+    pub(crate) font_names: Vec<SharedString>,
+    pub(crate) fonts_open: bool,
+    /// Every option of the subtitles is on view, not only the designs.
+    pub(crate) look_open: bool,
+    pub(crate) font_input: Entity<TextInput>,
     /// Frame on screen in the video editor.
     pub(crate) preview: Option<Arc<RenderImage>>,
+    /// Pixels it fills.
+    pub(crate) preview_area: (u32, u32),
     pub(crate) skills_page: usize,
     /// Id of the skill whose text is in the fields.
     pub(crate) skill_loaded: Option<String>,
     /// The delete button was pressed once.
     pub(crate) skill_delete: bool,
+    /// The text in the fields was written by the AI and is not saved.
+    pub(crate) skill_proposed: bool,
+    /// The open skill is shown as Markdown, to edit it.
+    pub(crate) skill_raw: bool,
     pub(crate) skill_name: Entity<TextInput>,
     pub(crate) skill_description: Entity<TextInput>,
     pub(crate) skill_body: Entity<TextInput>,
@@ -178,16 +231,169 @@ pub struct MainWindow {
     pub(crate) kick_from: Entity<TextInput>,
     pub(crate) kick_to: Entity<TextInput>,
     pub(crate) kick_channel: Entity<TextInput>,
-    /// Show the activity log instead of the finished clips.
-    pub(crate) show_log: bool,
+    /// What the page of the clips shows of the job.
+    pub(crate) work_tab: WorkTab,
     /// Current page of the first-run guide.
     pub(crate) onboarding_step: usize,
+    /// Button that deletes something, pressed once: it asks before doing it.
+    pub(crate) confirming: Option<(&'static str, usize)>,
+    /// The page whose first field was already focused.
+    entered: Option<Tab>,
+    /// The pointer is over the notices, and the last one whose time is running.
+    pub(crate) toasts_held: bool,
+    pub(crate) toasts_timed: u64,
     bindings: Rc<Bindings>,
     ui: Ui,
     _subscriptions: Vec<Subscription>,
 }
 
+/// Ctrl+1 to Ctrl+9 (Cmd on a Mac) open the pages, in the order of the bar.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = nexora, no_json)]
+struct GoTo(usize);
+
+pub(crate) const SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘ "
+} else {
+    "Ctrl "
+};
+pub(crate) const OPEN_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘ O"
+} else {
+    "Ctrl O"
+};
+pub(crate) const GENERATE_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘ Enter"
+} else {
+    "Ctrl Enter"
+};
+
+gpui::actions!(
+    nexora,
+    [
+        NextControl,
+        PreviousControl,
+        OpenVideos,
+        Generate,
+        CloseNotice
+    ]
+);
+
+/// Keys that work on any page.
+fn app_keys() -> [KeyBinding; 5] {
+    let (open, generate) = if cfg!(target_os = "macos") {
+        ("cmd-o", "cmd-enter")
+    } else {
+        ("ctrl-o", "ctrl-enter")
+    };
+    [
+        KeyBinding::new("tab", NextControl, None),
+        KeyBinding::new("shift-tab", PreviousControl, None),
+        KeyBinding::new(open, OpenVideos, None),
+        KeyBinding::new(generate, Generate, None),
+        KeyBinding::new("escape", CloseNotice, None),
+    ]
+}
+
+fn page_keys() -> [KeyBinding; 9] {
+    let keys = if cfg!(target_os = "macos") {
+        [
+            "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+        ]
+    } else {
+        [
+            "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+            "ctrl-9",
+        ]
+    };
+    let mut page = 0;
+    keys.map(|key| {
+        page += 1;
+        KeyBinding::new(key, GoTo(page - 1), None)
+    })
+}
+
+/// The last size, or a comfortable one; never larger than the screen.
+fn window_bounds(last: Option<WindowSize>, cx: &App) -> WindowBounds {
+    let last = last.unwrap_or(WindowSize {
+        width: 1280.,
+        height: 820.,
+        maximized: false,
+    });
+    let (mut width, mut height) = (last.width.max(MIN_WINDOW.0), last.height.max(MIN_WINDOW.1));
+    if let Some(display) = cx.primary_display() {
+        let area = display.visible_bounds().size;
+        width = width.min(f32::from(area.width) * 0.96);
+        height = height.min(f32::from(area.height) * 0.94);
+    }
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    if last.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
 impl MainWindow {
+    pub(crate) fn go_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if tab != Tab::Edit {
+            self.pause_preview();
+        }
+        self.save_skill(cx);
+        self.confirming = None;
+        self.tab = tab;
+        if tab == Tab::History {
+            self.dispatch(Action::HistoryShown);
+        }
+        if tab == Tab::Kick {
+            self.dispatch(Action::KickShown);
+        }
+        cx.notify();
+    }
+
+    /// Covers the window while files are over it and says what dropping them does.
+    fn drop_hint(&self) -> impl IntoElement + use<> {
+        let (title, text) = match self.tab {
+            Tab::Edit => ("Suelta para editar", "Se abre en el editor"),
+            Tab::Social => (
+                "Suelta para publicar",
+                "Se prepara, pero no se publica todavía",
+            ),
+            _ => (
+                "Suelta para sacar clips",
+                "Se añade a la lista de «Crear clips»",
+            ),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .p_6()
+            .bg(rgb(theme::BACKGROUND).opacity(0.98))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .children(marks(theme::ACCENT))
+                    .child(div().text_2xl().child(title))
+                    .child(div().text_sm().text_color(rgb(theme::MUTED)).child(text)),
+            )
+    }
+
+    /// The first press of a button that deletes only asks; `true` on the second.
+    pub(crate) fn confirmed(&mut self, what: (&'static str, usize)) -> bool {
+        if self.confirming == Some(what) {
+            self.confirming = None;
+            return true;
+        }
+        self.confirming = Some(what);
+        false
+    }
+
     pub(crate) fn dispatch(&mut self, action: Action) {
         for handler in &self.bindings.handlers {
             if handler(&action, &self.state, &self.ui) {
@@ -204,41 +410,69 @@ impl Render for MainWindow {
             self.assistant_input
                 .update(cx, |input, cx| input.clear(window, cx));
         }
+        self.load_fonts(cx);
+        self.screen = Screen::new(window.viewport_size());
+        window.set_rem_size(px(16. * self.screen.scale()));
+        if self.pane_of != self.tab {
+            self.pane_of = self.tab;
+            // While it works, what matters is how it goes.
+            self.pane = usize::from(self.tab == Tab::Studio && self.state.studio.running);
+        }
+        if self.entered != Some(self.tab) && !self.state.onboarding {
+            self.entered = Some(self.tab);
+            // The chat is for writing: no click needed first.
+            if self.tab == Tab::Assistant {
+                let field = self.assistant_input.focus_handle(cx);
+                window.focus(&field, cx);
+            }
+        }
         if self.state.onboarding {
-            return self.render_onboarding(cx).into_any_element();
+            return div()
+                .size_full()
+                .relative()
+                .child(self.render_onboarding(cx))
+                .children(self.render_toasts(cx))
+                .into_any_element();
         }
         let body = match self.tab {
             Tab::Assistant => self.render_assistant(cx).into_any_element(),
-            Tab::Studio => self.render_studio(cx).into_any_element(),
+            Tab::Studio => self.render_studio(window, cx).into_any_element(),
             Tab::Edit => self.render_editor(window, cx),
             Tab::Kick => self.render_kick(cx),
+            Tab::History => self.render_history(cx),
             Tab::Social => self.render_social(cx),
             Tab::Skills => self.render_skills(cx),
-            Tab::Providers => self.render_providers(cx).into_any_element(),
+            Tab::Providers => self.render_ai(cx).into_any_element(),
             Tab::Setup => self.render_setup(cx).into_any_element(),
         };
+        // Only files from outside are ever dragged over the window.
+        let dropping = cx.has_active_drag().then(|| self.drop_hint());
         div()
             .size_full()
+            .relative()
             .flex()
-            .bg(rgb(theme::BACKGROUND))
+            .bg(rgb(theme::SIDEBAR))
             .text_color(rgb(theme::TEXT))
             .child(self.render_sidebar(cx))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .my(px(EDGE))
+                    .mr(px(EDGE))
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .px_6()
-                    .pt_5()
-                    .pb_4()
-                    .child(page_header(self.tab.title(), self.tab.subtitle()))
+                    .rounded(px(CORNER))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::BACKGROUND))
+                    .child(self.render_header(cx))
                     .child(div().flex_1().min_h_0().child(body)),
             )
+            .children(self.render_toasts(cx))
+            .children(dropping)
             // Videos or folders dropped anywhere become clips, except on the video editor
             // and on the networks page.
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(theme::ACCENT_SOFT)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let paths = paths.paths().to_vec();
                 if this.tab == Tab::Edit {
@@ -261,26 +495,69 @@ impl Render for MainWindow {
 /// start background work (hardware detection) with the given [`Ui`].
 pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
     application()
+        .with_assets(Icons)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             crate::input::bind_keys(cx);
+            cx.bind_keys(page_keys());
+            cx.bind_keys(app_keys());
             let (tx, mut rx) = unbounded::<Update>();
             let ui = Ui { tx };
             let mut bindings = Bindings::default();
             bind(&mut bindings, &ui);
             let bindings = Rc::new(bindings);
 
-            let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds(initial.window, cx)),
+                window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Nexora IA — Editor de clips con IA local".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
-            cx.open_window(options, move |_, cx| {
-                cx.new(move |cx: &mut Context<MainWindow>| {
+            cx.open_window(options, move |window, cx| {
+                // The window is busy while it handles a key: the focus moves right after.
+                let handle = window.window_handle();
+                App::on_action(cx, move |_: &NextControl, cx| {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| window.focus_next(cx));
+                    })
+                });
+                App::on_action(cx, move |_: &PreviousControl, cx| {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| window.focus_prev(cx));
+                    })
+                });
+                let view = cx.new(move |cx: &mut Context<MainWindow>| {
+                    let view = cx.weak_entity();
+                    App::on_action(cx, move |GoTo(i): &GoTo, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.state.onboarding {
+                                this.go_to(Tab::ALL[*i], cx);
+                            }
+                        });
+                    });
+                    let view = cx.weak_entity();
+                    App::on_action(cx, move |_: &OpenVideos, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.state.onboarding {
+                                this.open_videos(cx);
+                            }
+                        });
+                    });
+                    let view = cx.weak_entity();
+                    App::on_action(cx, move |_: &Generate, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.state.onboarding && this.tab == Tab::Studio {
+                                this.generate(cx);
+                            }
+                        });
+                    });
+                    let view = cx.weak_entity();
+                    App::on_action(cx, move |_: &CloseNotice, cx| {
+                        let _ = view.update(cx, |this, cx| this.close_last_toast(cx));
+                    });
                     // Apply updates from worker threads, in batches, on the UI thread.
                     cx.spawn(async move |this, cx| {
                         while let Some(first) = rx.next().await {
@@ -289,7 +566,9 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                                 batch.push(more);
                             }
                             let applied = this.update(cx, |view, cx| {
-                                let lines = view.state.studio.log.len();
+                                // Who went up to read is left there.
+                                let log = &view.log_scroll;
+                                let at_the_end = log.max_offset().y + log.offset().y <= px(24.);
                                 let chat = (
                                     view.state.assistant.messages.len(),
                                     view.state.assistant.messages.last().map(|m| m.text.len()),
@@ -299,8 +578,7 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                                 for update in batch {
                                     update(&mut view.state);
                                 }
-                                if view.state.studio.log.len() != lines || view.state.studio.running
-                                {
+                                if at_the_end {
                                     view.log_scroll.scroll_to_bottom();
                                 }
                                 let chat_now = (
@@ -311,13 +589,18 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                                     view.chat_scroll.scroll_to_bottom();
                                 }
                                 if !had_providers {
+                                    // The page opens on the AI in use.
+                                    view.state.providers.selected = view.state.providers.active;
                                     view.editor_loaded_for = None;
                                 }
-                                // Activity while working; the clips once it is done.
+                                if view.history_seen != view.state.history.changed {
+                                    view.history_pictures(cx);
+                                }
+                                // The steps while working; the clips once it is done.
                                 match (was_running, view.state.studio.running) {
-                                    (false, true) => view.show_log = true,
-                                    (true, false) => {
-                                        view.show_log = view.state.studio.results.is_empty()
+                                    (false, true) => view.work_tab = WorkTab::Steps,
+                                    (true, false) if !view.state.studio.results.is_empty() => {
+                                        view.work_tab = WorkTab::Clips
                                     }
                                     _ => {}
                                 }
@@ -329,14 +612,27 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                         }
                     })
                     .detach();
-                    let assistant_input = cx.new(|cx| {
-                        TextInput::new("Escribe lo que quieres hacer y pulsa Enter…", cx)
-                    });
+                    let assistant_input =
+                        cx.new(|cx| TextInput::new("Escribe lo que quieres hacer", cx).bare());
                     let key_input =
                         cx.new(|cx| TextInput::new("Pega aquí tu token", cx).masked(true));
-                    let model_input = cx.new(|cx| TextInput::new("Modelo", cx));
+                    let model_input =
+                        cx.new(|cx| TextInput::new("Busca un modelo o escribe su nombre", cx));
                     let url_input = cx.new(|cx| TextInput::new("http://127.0.0.1:8080/v1", cx));
                     let cue_input = cx.new(|cx| TextInput::new("Texto de esta línea", cx));
+                    let title_input = cx.new(|cx| TextInput::new("Título del clip", cx));
+                    let titled = cx.observe(&title_input, |this: &mut MainWindow, input, cx| {
+                        let text = input.read(cx).text();
+                        this.title_typed(text, cx);
+                    });
+                    let history_input =
+                        cx.new(|cx| TextInput::new("Busca por título, video o lo que se dice", cx));
+                    let history = cx.observe(&history_input, |this: &mut MainWindow, _, cx| {
+                        this.history_typed(cx)
+                    });
+                    let font_input = cx.new(|cx| TextInput::new("Buscar tipografía", cx));
+                    let font_typed =
+                        cx.observe(&font_input, |_: &mut MainWindow, _, cx| cx.notify());
                     let skill_name = cx.new(|cx| TextInput::new("Nombre", cx));
                     let skill_description = cx.new(|cx| TextInput::new("En una frase", cx));
                     let skill_body =
@@ -369,6 +665,7 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                         ),
                         // The size estimate follows the times typed.
                         cx.observe(&kick_from, |_, _, cx| cx.notify()),
+                        cx.observe(&model_input, |_, _, cx| cx.notify()),
                         cx.observe(&kick_to, |_, _, cx| cx.notify()),
                     ];
                     // The save button follows what is typed.
@@ -407,26 +704,48 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                     MainWindow {
                         state: initial,
                         tab: Tab::from_env(),
-                        log_scroll: UniformListScrollHandle::new(),
+                        log_scroll: ScrollHandle::new(),
                         chat_scroll: ScrollHandle::new(),
                         assistant_input,
                         key_input,
                         model_input,
+                        screen: Screen {
+                            width: 1280.,
+                            height: 820.,
+                        },
+                        pane: 0,
+                        pane_of: Tab::from_env(),
+                        models_open: false,
                         url_input,
                         editor_loaded_for: None,
                         pending_clear: false,
                         cue_selected: None,
                         cue_input,
+                        review_shown: None,
+                        review_picture: None,
+                        title_input,
+                        history_input,
+                        history_count: crate::state::HISTORY_PAGE,
+                        history_seen: 0,
+                        font_names: Vec::new(),
+                        fonts_open: false,
+                        look_open: false,
+                        font_input,
                         preview: None,
+                        preview_area: (0, 0),
                         skills_page: 0,
                         skill_loaded: None,
                         skill_delete: false,
+                        skill_proposed: false,
+                        skill_raw: false,
                         skill_name,
                         skill_description,
                         skill_body,
                         skill_search,
                         niche_input,
                         social_page: 0,
+                        ai_page: usize::from(std::env::var("NEXORA_TAB").is_ok_and(|t| t == "uso")),
+                        usage_view: 0,
                         post_loaded: 0,
                         account_loaded: None,
                         post_title,
@@ -439,19 +758,51 @@ pub fn run(initial: AppState, bind: impl FnOnce(&mut Bindings, &Ui) + 'static) {
                         kick_from,
                         kick_to,
                         kick_channel,
-                        show_log: true,
+                        work_tab: WorkTab::Steps,
                         onboarding_step: 0,
+                        confirming: None,
+                        entered: None,
+                        toasts_held: false,
+                        toasts_timed: 0,
                         bindings,
                         ui,
-                        _subscriptions: [subscription, typed, searched, niche]
-                            .into_iter()
-                            .chain(edits)
-                            .chain(kick)
-                            .collect(),
+                        _subscriptions: [
+                            subscription,
+                            typed,
+                            searched,
+                            niche,
+                            font_typed,
+                            titled,
+                            history,
+                        ]
+                        .into_iter()
+                        .chain(edits)
+                        .chain(kick)
+                        .collect(),
                     }
-                })
+                });
+                let closing = view.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let bounds = window.window_bounds();
+                    let area = bounds.get_bounds().size;
+                    let size = WindowSize {
+                        width: area.width.into(),
+                        height: area.height.into(),
+                        maximized: matches!(bounds, WindowBounds::Maximized(_)),
+                    };
+                    closing.update(cx, |this, _| this.dispatch(Action::WindowClosed(size)));
+                    true
+                });
+                view
             })
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[test]
+fn every_page_has_a_shortcut() {
+    assert_eq!(app_keys().len(), 5);
+    // A key that gpui cannot read stops the app as it starts.
+    assert_eq!(page_keys().len(), Tab::ALL.len());
 }

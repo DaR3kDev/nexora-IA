@@ -13,15 +13,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
+use nexora_ui::{LineKind, Spotted, TextLook};
 use serde::Serialize;
 
-use crate::ai::moments::Durations;
+use crate::ai::moments::rating::Keep;
+use crate::ai::moments::{Durations, Moment};
 use crate::ai::skills::{self, Skill};
+use crate::ai::taste::{self, Example};
+use crate::ai::whisper::Segment;
 use crate::ai::{Backend, Ollama};
-use crate::infra::{fsx, home};
+use crate::infra::{disk, fsx, home};
 use crate::system::profile::Profile;
 use crate::video::editor::Layout;
 use crate::video::media::encoder::EncoderConfig;
+use crate::video::quality::Quality;
 
 mod analysis;
 mod cache;
@@ -29,23 +34,35 @@ mod editing;
 mod preflight;
 mod report;
 mod transcription;
+mod voices;
 
 pub const MIN_CLIPS_PER_BLOCK: usize = 1;
 pub const MAX_CLIPS_PER_BLOCK: usize = 2;
+
+/// Bytes for a few clips, or for the audio of a block.
+const LEAST_SPACE: u64 = 300_000_000;
 
 #[derive(Debug, Clone)]
 pub struct Job {
     pub videos: Vec<PathBuf>,
     pub output_dir: Option<PathBuf>,
     pub layout: Layout,
+    pub quality: Quality,
     pub montage: bool,
     /// Draw what is said on the clips.
     pub subtitles: bool,
+    pub look: TextLook,
     /// Guides for the AI, and the niche or topic of the videos.
     pub skills: Vec<Skill>,
     pub niche: String,
+    /// What the user thought of other clips.
+    pub taste: Vec<Example>,
     pub max_clip_secs: f64,
+    /// Which moments become clips.
+    pub keep: Keep,
     pub language: String,
+    /// Audio track with the streamer's voice, from 1; 0 finds it.
+    pub microphone: usize,
     pub ollama_model: Option<String>,
     /// AI from the IA page when it is not the local Ollama (cloud, llama.cpp…).
     pub remote_ai: Option<crate::ai::providers::Resolved>,
@@ -61,14 +78,64 @@ pub struct ClipInfo {
     /// File name of the source video (or "Todos los videos" for the montage).
     pub source: String,
     pub secs: f64,
+    /// From 0 to 100, if the AI rated it.
+    pub score: Option<u8>,
     /// Why it was chosen, if a skill asked for it.
     pub note: String,
 }
 
 pub enum Event {
-    Log(String),
-    Progress { fraction: f32, label: String },
+    Log(LineKind, String),
+    Progress {
+        /// 0 = listening, 1 = choosing, 2 = cutting.
+        step: usize,
+        fraction: f32,
+        label: String,
+    },
+    /// How a video sounds so far: one number (dB) per second.
+    Sound {
+        video: usize,
+        name: String,
+        secs: f64,
+        levels: Vec<f32>,
+    },
+    /// A phrase of the video of the last `Sound`; without text, only how far it is known.
+    Heard {
+        start: f64,
+        end: f64,
+        text: String,
+    },
+    /// The moments of a video, each time they change.
+    Spotted {
+        video: usize,
+        moments: Vec<Spotted>,
+    },
+    /// The video it is working on.
+    Video(usize),
     Clip(ClipInfo),
+}
+
+/// What the AI found, for the user to choose.
+pub struct Proposal<'a> {
+    /// Position of the video, moment and whether the AI would cut it; in order of time.
+    pub moments: Vec<(usize, Moment, bool)>,
+    pub transcripts: &'a [Vec<Segment>],
+    pub layout: Layout,
+}
+
+/// Gives back the moments to cut, with the position of their video.
+pub type Review<'a> = &'a dyn Fn(Proposal) -> Result<Vec<(usize, Moment)>>;
+
+/// Everything that was found, in order of time.
+fn proposed(found: Vec<analysis::Found>) -> Vec<(usize, Moment, bool)> {
+    let mut all = Vec::new();
+    for (video, found) in found.into_iter().enumerate() {
+        let from = all.len();
+        all.extend(found.kept.into_iter().map(|m| (video, m, true)));
+        all.extend(found.rest.into_iter().map(|m| (video, m, false)));
+        all[from..].sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+    }
+    all
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,19 +153,37 @@ struct Emitter<'a> {
 impl Emitter<'_> {
     fn log(&self, text: impl Into<String>) {
         let text = text.into();
-        crate::infra::diagnostics::write(&text);
-        (self.emit)(Event::Log(text));
+        let text = text.trim();
+        match text.strip_prefix("Aviso: ") {
+            Some(warning) => self.line(LineKind::Warning, warning),
+            None => self.line(LineKind::Info, text),
+        }
     }
 
-    /// Phase weights: transcription 60 %, AI 25 %, editing 15 %.
-    fn progress(&self, phase: usize, done: usize, total: usize, label: impl Into<String>) {
-        let (base, weight) = [(0.0, 0.60), (0.60, 0.25), (0.85, 0.15)][phase.min(2)];
+    /// The title of a part of the job.
+    fn step(&self, text: impl AsRef<str>) {
+        self.line(LineKind::Step, text.as_ref());
+    }
+
+    fn line(&self, kind: LineKind, text: &str) {
+        crate::infra::diagnostics::write(text);
+        (self.emit)(Event::Log(kind, text.to_string()));
+    }
+
+    fn progress(&self, step: usize, done: usize, total: usize, label: impl Into<String>) {
         let part = if total == 0 {
             1.0
         } else {
             done as f32 / total as f32
         };
+        self.progress_to(step, part, label);
+    }
+
+    /// Weight of each step: transcription 60 %, AI 25 %, editing 15 %.
+    fn progress_to(&self, step: usize, part: f32, label: impl Into<String>) {
+        let (base, weight) = [(0.0, 0.60), (0.60, 0.25), (0.85, 0.15)][step.min(2)];
         (self.emit)(Event::Progress {
+            step,
             fraction: base + weight * part.clamp(0.0, 1.0),
             label: label.into(),
         });
@@ -119,6 +204,7 @@ pub fn run(
     profile: &Profile,
     encoder: &EncoderConfig,
     emit: &dyn Fn(Event),
+    review: Option<Review>,
     cancel: &AtomicBool,
 ) -> Result<Summary> {
     let out = Emitter { emit };
@@ -140,24 +226,31 @@ pub fn run(
 
     let ollama = Ollama::new();
     let ready = preflight::check(job, profile, &ollama, &out, cancel)?;
-    out.log(profile.summary());
+    out.step("Preparación");
+    out.log(profile.summary().replace(" | ", " · "));
     out.log(format!(
-        "Videos: {} | Formato: {} | Clips de hasta {:.0} s | Codificador: {}{}",
+        "Videos: {} · Formato: {} · Clips de hasta {:.0} s · Codificador: {}{}",
         job.videos.len(),
         layout.label(),
         durations.max,
         encoder.encoder.ffmpeg_name(),
-        if job.montage { " | Montaje: sí" } else { "" }
+        if job.montage { " · Montaje: sí" } else { "" }
     ));
     let output_dir = job
         .output_dir
         .clone()
         .unwrap_or_else(|| default_output_dir(&job.videos));
     std::fs::create_dir_all(&output_dir)?;
+    // Better to know before the long work than after it.
+    disk::ensure_clips_fit(&output_dir, LEAST_SPACE)?;
+    disk::ensure_clips_fit(&home::temp_dir(), LEAST_SPACE)?;
     let temp = fsx::TempDir::new(&home::temp_dir(), job.keep_temp)?;
 
     // Phase 1. Whisper is dropped as soon as it is done.
-    let transcripts = transcription::run(
+    let transcription::Heard {
+        transcripts,
+        tracks,
+    } = transcription::run(
         job,
         profile,
         &ready.whisper,
@@ -176,7 +269,18 @@ pub fn run(
         Some(provider) => Backend::Remote(provider),
         None => Backend::Ollama(&ollama),
     };
-    let guide = skills::guide(&job.skills, &job.niche, backend.guide_chars(profile));
+    let written = skills::guide(&job.skills, &job.niche, backend.guide_chars(profile));
+    let learned = taste::guide(&job.taste, &job.niche, backend.taste_chars(profile));
+    if learned.is_some() {
+        let (good, bad) = taste::count(&job.taste);
+        out.log(format!(
+            "La IA tiene en cuenta tus respuestas: {good} clip(s) que te sirvieron y {bad} que no."
+        ));
+    }
+    let guide = match (&written, learned) {
+        (Some(written), Some(learned)) => Some(format!("{written}{learned}")),
+        (written, learned) => learned.or_else(|| written.clone()),
+    };
     if !job.skills.is_empty() {
         let names: Vec<&str> = job.skills.iter().map(|s| s.name.as_str()).collect();
         out.log(format!(
@@ -191,6 +295,11 @@ pub fn run(
             profile,
             durations,
             guide: guide.as_deref(),
+            asked: written.as_deref(),
+            taste: taste::groups(&job.taste, &job.niche),
+            niche: &job.niche,
+            keep: job.keep,
+            tracks: &tracks,
         },
         &transcripts,
         &out,
@@ -199,10 +308,37 @@ pub fn run(
     if job.remote_ai.is_none() {
         ollama.unload(&ready.llm);
     }
-    let moments = found?;
-    if moments.iter().all(Vec::is_empty) {
+    let found = found?;
+    if found.iter().all(|f| f.kept.is_empty()) {
         bail!("La IA no devolvió momentos válidos.");
     }
+    let moments: Vec<Vec<Moment>> = match review {
+        None => found.into_iter().map(|f| f.kept).collect(),
+        Some(review) => {
+            out.progress(1, 1, 1, "Esperando a que elijas los momentos");
+            out.log("Esperando a que elijas los momentos…");
+            let chosen = review(Proposal {
+                moments: proposed(found),
+                transcripts: &transcripts,
+                layout,
+            })?;
+            let mut moments = vec![Vec::new(); job.videos.len()];
+            for (video, moment) in chosen {
+                moments[video].push(moment);
+            }
+            for (video, chosen) in moments.iter().enumerate() {
+                (out.emit)(Event::Spotted {
+                    video,
+                    moments: analysis::spotted(chosen, &[]),
+                });
+            }
+            out.log(format!(
+                "Elegiste {} momento(s)",
+                moments.iter().map(Vec::len).sum::<usize>()
+            ));
+            moments
+        }
+    };
 
     // Phase 3.
     let edited = editing::run(

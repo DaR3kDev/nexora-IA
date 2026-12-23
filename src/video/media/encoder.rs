@@ -51,7 +51,7 @@ impl EncoderConfig {
     pub fn software(profile: &Profile) -> Self {
         Self {
             encoder: Encoder::Software,
-            x264_preset: if profile.tier == Tier::Low {
+            x264_preset: if profile.tier <= Tier::Low {
                 "veryfast"
             } else {
                 "fast"
@@ -75,6 +75,17 @@ impl EncoderConfig {
         }
     }
 
+    /// Arguments right before the `-i` of a long video. An NVIDIA card also reads it: 40 %
+    /// less CPU, and FFmpeg goes on without it if it cannot. The same through Direct3D
+    /// gained nothing. Fewer threads need fewer frames in RAM.
+    pub fn read_args(&self) -> Vec<String> {
+        match self.encoder {
+            Encoder::Nvenc => vec!["-hwaccel".into(), "cuda".into()],
+            _ if self.threads > 0 => vec!["-threads".into(), self.threads.to_string()],
+            _ => Vec::new(),
+        }
+    }
+
     /// Last filter of the chain: pixel format (or upload to the GPU for VAAPI).
     pub fn final_filter(&self) -> &'static str {
         match self.encoder {
@@ -83,25 +94,27 @@ impl EncoderConfig {
         }
     }
 
-    /// Video encoder arguments, quality close to CRF 22-23.
-    pub fn video_args(&self) -> Vec<String> {
+    /// Video encoder arguments, quality close to CRF 19: the networks compress it again.
+    pub fn video_args(&self, (width, height): (u32, u32)) -> Vec<String> {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut args = match self.encoder {
             Encoder::Nvenc => s(&[
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p4",
+                "p5",
                 "-rc",
                 "vbr",
                 "-cq",
-                "23",
+                "19",
+                "-spatial-aq",
+                "1",
                 "-b:v",
                 "0",
             ]),
             Encoder::Amf => s(&[
-                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p",
-                "24",
+                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p",
+                "21",
             ]),
             Encoder::Qsv => s(&[
                 "-c:v",
@@ -109,13 +122,15 @@ impl EncoderConfig {
                 "-preset",
                 "medium",
                 "-global_quality",
-                "23",
+                "20",
             ]),
             Encoder::VideoToolbox => {
-                s(&["-c:v", "h264_videotoolbox", "-b:v", "8M", "-allow_sw", "1"])
+                // About 12 Mb/s in 1080p and 50 in 4K.
+                let rate = format!("{}k", (width as u64 * height as u64 * 6 / 1000).max(2000));
+                s(&["-c:v", "h264_videotoolbox", "-b:v", &rate, "-allow_sw", "1"])
             }
-            Encoder::Vaapi => s(&["-c:v", "h264_vaapi", "-qp", "23"]),
-            Encoder::Software => s(&["-c:v", "libx264", "-preset", self.x264_preset, "-crf", "23"]),
+            Encoder::Vaapi => s(&["-c:v", "h264_vaapi", "-qp", "20"]),
+            Encoder::Software => s(&["-c:v", "libx264", "-preset", self.x264_preset, "-crf", "19"]),
         };
         if self.threads > 0 {
             args.extend(["-threads".into(), self.threads.to_string()]);
@@ -181,7 +196,7 @@ fn test_encode(ffmpeg: &Path, config: &EncoderConfig) -> bool {
             "-frames:v",
             "5",
         ])
-        .args(config.video_args())
+        .args(config.video_args((320, 240)))
         .args(["-f", "null", "-"]);
     run(cmd, "ffmpeg", None, false).is_ok()
 }

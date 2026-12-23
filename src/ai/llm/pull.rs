@@ -155,7 +155,7 @@ impl Ollama {
     }
 
     /// Whether the server runs on this computer (its files can be repaired here).
-    fn is_local(&self) -> bool {
+    pub fn is_local(&self) -> bool {
         ["//127.0.0.1:", "//localhost:", "//[::1]:"]
             .iter()
             .any(|host| self.base.contains(host))
@@ -163,7 +163,7 @@ impl Ollama {
 }
 
 /// `OLLAMA_MODELS`, or Ollama's default folder.
-fn blobs_dir() -> Option<PathBuf> {
+pub fn blobs_dir() -> Option<PathBuf> {
     let models = match std::env::var_os("OLLAMA_MODELS").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => {

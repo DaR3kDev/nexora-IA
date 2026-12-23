@@ -126,6 +126,12 @@ fn no_picture(errors: &Path) -> anyhow::Error {
 }
 
 fn show(c: &Composition, at: f64, emit: &dyn Fn(Event)) -> Result<()> {
+    emit(Event::Still(still(c, at)?));
+    Ok(())
+}
+
+/// The picture at `at` seconds.
+pub fn still(c: &Composition, at: f64) -> Result<Frame> {
     let temp = TempDir::new(&home::temp_dir(), false)?;
     let errors = temp.path.join("video.txt");
     // The last frame of a file may begin a little before its end.
@@ -133,8 +139,7 @@ fn show(c: &Composition, at: f64, emit: &dyn Fn(Event)) -> Result<()> {
         let from = at.min(c.length() - back).max(0.0);
         let (_ffmpeg, mut out) = Running::start(c.preview_video(from, true, &temp.path)?, &errors)?;
         if let Some(frame) = read_frame(&mut out, c.preview_size()) {
-            emit(Event::Still(frame));
-            return Ok(());
+            return Ok(frame);
         }
     }
     bail!(no_picture(&errors))
@@ -314,13 +319,17 @@ mod tests {
             start: 5.0,
             end: 9.0,
             layout: Layout::Original,
+            quality: Default::default(),
+            screen: (1280, 720),
             cues: vec![Cue {
                 start: 5.0,
                 end: 9.0,
                 text: "¡Texto corregido, señor!".into(),
+                words: Vec::new(),
             }],
             text_size: 2,
             text_position: 0,
+            look: Default::default(),
             voice: 1.0,
             music: Some((dir.join("musica.mp3"), 0.4)),
             picture: Some(Picture {

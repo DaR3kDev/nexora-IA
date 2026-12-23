@@ -3,11 +3,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use nexora_ui::{Action, Bindings, ToolItem, Ui};
+use nexora_ui::{Action, Bindings, Download, Stage, Toast, ToolItem, Ui};
 
 use crate::ai::Ollama;
 use crate::ai::{models, whisper};
+use crate::app::notice;
 use crate::app::session::{Shared, UiMutexExt};
+use crate::infra::process::is_cancelled;
 use crate::infra::{diagnostics, home, process};
 use crate::system::hardware;
 use crate::system::installer::{self, Outcome, Tool};
@@ -35,6 +37,19 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     Some(tool) => install(session.clone(), ui.clone(), Some(tool)),
                     None => prepare(session.clone(), ui.clone()),
                 }
+            }
+            true
+        }
+        Action::SetupCancel => {
+            let s = session.guard();
+            if s.busy_setup {
+                s.cancel_setup.store(true, Ordering::Relaxed);
+                ui.update(|st| {
+                    let working = st.setup.steps.iter_mut();
+                    for step in working.filter(|d| d.stage == Stage::Working) {
+                        step.start("Cancelando…");
+                    }
+                });
             }
             true
         }
@@ -122,7 +137,7 @@ pub fn tool_status(
         .unwrap_or_else(|| profile.whisper_model.clone());
     let installed = models::whisper_installed(&whisper_name);
     items.push(ToolItem {
-        name: format!("Modelo de voz {whisper_name}"),
+        name: voice_row(&whisper_name),
         ok: installed,
         detail: if installed {
             models::whisper_path(&whisper_name).display().to_string()
@@ -153,7 +168,7 @@ pub fn tool_status(
         .unwrap_or_else(|| profile.ollama_model.clone());
     let has = running && ollama.has_model(&llm);
     items.push(ToolItem {
-        name: format!("Modelo de IA {llm}"),
+        name: llm_row(&llm),
         ok: has,
         detail: if has {
             "Instalado".into()
@@ -177,12 +192,11 @@ pub fn detect(session: Shared, ui: Ui) {
     }
     ui.update(|state| {
         state.setup.busy = true;
-        state.setup.progress = 0.3;
         state.setup.status = "Revisando tu equipo y las herramientas…".into();
     });
     thread::spawn(move || {
         let hw = hardware::detect();
-        let profile = Profile::for_hardware(&hw);
+        let profile = Profile::for_this(&hw);
         let software_only = session.guard().settings.software_encoder;
         let enc = encoder::choose(&profile, software_only);
         let settings = session.guard().settings.clone();
@@ -232,79 +246,93 @@ fn begin(
             return None;
         }
         s.busy_setup = true;
-        (profile, s.settings.clone(), s.cancel.clone())
+        (profile, s.settings.clone(), s.cancel_setup.clone())
     };
     cancel.store(false, Ordering::Relaxed);
     ui.update(|state| {
         state.setup.busy = true;
-        state.setup.progress = 0.0;
+        state.setup.status.clear();
     });
     Some((profile, settings, cancel))
 }
 
-/// Ends a busy period: shows `message` and checks everything again.
-fn finish(session: Shared, ui: Ui, message: String) {
+/// Ends a busy period: says how it went and checks everything again.
+fn finish(session: Shared, ui: Ui, toast: Toast) {
     session.guard().busy_setup = false;
     ui.update(move |state| {
         state.setup.busy = false;
-        state.setup.progress = 1.0;
+        state.setup.steps.clear();
+        state.toast(toast);
     });
-    detect(session, ui.clone());
-    // `detect` clears the status line; the result must stay visible.
-    ui.update(move |state| state.setup.status = message);
+    detect(session, ui);
+}
+
+/// Names of the Whisper model and the Ollama model to use.
+fn model_names(profile: &Profile, settings: &home::Settings) -> (String, String) {
+    let whisper = settings.whisper_model.as_ref();
+    let llm = settings.ollama_model.as_ref();
+    (
+        whisper.unwrap_or(&profile.whisper_model).clone(),
+        llm.unwrap_or(&profile.ollama_model).clone(),
+    )
+}
+
+/// As named on the list of tools, which shows their state too.
+fn voice_row(name: &str) -> String {
+    format!("Modelo de voz {name}")
+}
+
+fn llm_row(name: &str) -> String {
+    format!("Modelo de IA {name}")
+}
+
+/// The models that still have to be downloaded.
+fn missing_models((whisper, llm): &(String, String)) -> Vec<Download> {
+    let voice = (!models::whisper_installed(whisper)).then(|| voice_row(whisper));
+    let llm = (!Ollama::new().has_model(llm)).then(|| llm_row(llm));
+    voice
+        .into_iter()
+        .chain(llm)
+        .map(Download::waiting)
+        .collect()
+}
+
+/// Changes the step called `name` on the page.
+fn step(ui: &Ui, name: &str, change: impl FnOnce(&mut Download) + Send + 'static) {
+    let name = name.to_string();
+    ui.update(move |st| {
+        if let Some(d) = st.setup.steps.iter_mut().find(|d| d.name == name) {
+            change(d);
+        }
+    });
 }
 
 /// Downloads the Whisper model and the Ollama model if they are missing.
-fn prepare_models(
-    profile: &Profile,
-    settings: &home::Settings,
-    status: &dyn Fn(String, f32),
-    cancel: &AtomicBool,
-) -> anyhow::Result<()> {
-    let whisper = settings
-        .whisper_model
-        .clone()
-        .unwrap_or_else(|| profile.whisper_model.clone());
-    let llm = settings
-        .ollama_model
-        .clone()
-        .unwrap_or_else(|| profile.ollama_model.clone());
-    models::download_whisper(
-        &whisper,
-        &|mb, total| {
-            let fraction = if total > 0 {
-                mb as f32 / total as f32 * 0.5
-            } else {
-                0.25
-            };
-            status(
-                format!("Descargando el modelo de voz {whisper}: {mb} / {total} MB"),
-                fraction,
-            );
-        },
-        Some(cancel),
-    )?;
+fn prepare_models(names: &(String, String), ui: &Ui, cancel: &AtomicBool) -> anyhow::Result<()> {
+    let (whisper, llm) = names;
+    let row = voice_row(whisper);
+    let begin = |d: &mut Download| d.start("Conectando…");
+    step(ui, &row, begin);
+    let progress = |mb, total| step(ui, &row, move |d| d.measure(mb, total));
+    models::download_whisper(whisper, &progress, Some(cancel))?;
+    step(ui, &row, Download::finish);
+
+    let row = llm_row(llm);
+    step(ui, &row, begin);
     let ollama = Ollama::new();
     if !ollama.is_running() {
         anyhow::bail!("Ollama no está en marcha: instálalo o inícialo y vuelve a intentarlo.");
     }
-    if !ollama.has_model(&llm) {
-        status(
-            format!("Descargando el modelo de IA {llm} (puede tardar varios minutos)…"),
-            0.5,
-        );
-        ollama.pull(
-            &llm,
-            &|mb, total| {
-                status(
-                    format!("Descargando el modelo de IA {llm}: {mb} / {total} MB"),
-                    0.5 + mb as f32 / total.max(1) as f32 * 0.5,
-                );
-            },
-            Some(cancel),
-        )?;
+    if !ollama.has_model(llm) {
+        let progress = |mb, total| step(ui, &row, move |d| d.measure(mb, total));
+        ollama.pull(llm, &progress, Some(cancel))?;
     }
+    step(ui, &row, Download::finish);
     Ok(())
+}
+
+fn cancelled() -> Toast {
+    Toast::info("Descarga cancelada").text("Lo que ya se había instalado se queda")
 }
 
 pub fn prepare(session: Shared, ui: Ui) {
@@ -312,21 +340,42 @@ pub fn prepare(session: Shared, ui: Ui) {
         return;
     };
     thread::spawn(move || {
-        let status = |text: String, progress: f32| {
-            ui.update(move |state| {
-                state.setup.status = text;
-                state.setup.progress = progress;
-            })
-        };
-        let message = match prepare_models(&profile, &settings, &status, &cancel) {
-            Ok(()) => "Modelos listos.".to_string(),
+        let names = model_names(&profile, &settings);
+        let steps = missing_models(&names);
+        ui.update(move |st| st.setup.steps = steps);
+        let toast = match prepare_models(&names, &ui, &cancel) {
+            Ok(()) => Toast::done("Modelos listos"),
+            Err(e) if is_cancelled(&e) => cancelled(),
             Err(e) => {
                 diagnostics::write(&format!("preparar modelos: {e:#}"));
-                format!("No se pudo terminar: {e:#}")
+                notice::failed("No se pudieron preparar los modelos", &e)
             }
         };
-        finish(session, ui, message);
+        finish(session, ui, toast);
     });
+}
+
+/// How an installation went. What is left for the user comes before what went well.
+fn outcome(done: &[&str], pages: &[&str], failed: &[String]) -> Toast {
+    let good = match done {
+        [] => String::new(),
+        done => format!("Ya quedó: {}. ", done.join(", ")),
+    };
+    if !pages.is_empty() {
+        let also = match failed {
+            [] => String::new(),
+            failed => format!(" No se pudo: {}", failed.join("; ")),
+        };
+        return Toast::need(format!("Termina de instalar {}", pages.join(", ")))
+            .text(format!("{good}Se abrió su página de descarga.{also}"))
+            .act("Ya lo instalé", Action::Detect);
+    }
+    if !failed.is_empty() {
+        return Toast::failed("No se pudo instalar todo")
+            .text(format!("{good}{}", failed.join("; ")))
+            .act("Reintentar", Action::InstallAll);
+    }
+    Toast::done("Instalación terminada").text(good.trim_end())
 }
 
 /// Installs one tool, or every missing tool and then the models (`only == None`).
@@ -335,12 +384,6 @@ pub fn install(session: Shared, ui: Ui, only: Option<Tool>) {
         return;
     };
     thread::spawn(move || {
-        let status = |text: String, progress: f32| {
-            ui.update(move |state| {
-                state.setup.status = text;
-                state.setup.progress = progress;
-            })
-        };
         let missing: Vec<Tool> = match only {
             Some(tool) => vec![tool],
             None => [
@@ -357,57 +400,60 @@ pub fn install(session: Shared, ui: Ui, only: Option<Tool>) {
             .collect(),
         };
 
+        let names = model_names(&profile, &settings);
+        let mut steps: Vec<Download> = missing
+            .iter()
+            .map(|t| Download::waiting(t.name()))
+            .collect();
+        if only.is_none() {
+            steps.extend(missing_models(&names));
+        }
+        ui.update(move |st| st.setup.steps = steps);
+
         let mut done = Vec::new();
         let mut pages = Vec::new();
         let mut failed = Vec::new();
-        for (n, tool) in missing.iter().enumerate() {
-            let fraction = n as f32 / (missing.len() as f32 + 1.0);
-            status(format!("Instalando {}…", tool.name()), fraction);
-            let log = |line: String| {
-                diagnostics::write(&line);
-                let line = line.trim().to_string();
-                if !line.starts_with('$') {
-                    status(format!("{}: {line}", tool.name()), fraction);
+        for tool in &missing {
+            let row = tool.name();
+            step(&ui, row, |d| {
+                d.start("Instalando, puede tardar unos minutos")
+            });
+            let log = |line: String| diagnostics::write(&line);
+            let progress = |mb, total| step(&ui, row, move |d| d.measure(mb, total));
+            match installer::install(*tool, &profile, &log, &progress, Some(&cancel)) {
+                Ok(Outcome::Installed | Outcome::Started) => {
+                    step(&ui, row, Download::finish);
+                    done.push(row);
                 }
-            };
-            match installer::install(*tool, &profile, &log, Some(&cancel)) {
-                Ok(Outcome::Installed | Outcome::Started) => done.push(tool.name()),
-                Ok(Outcome::OpenedPage(_)) => pages.push(tool.name()),
+                Ok(Outcome::OpenedPage(_)) => {
+                    step(&ui, row, |d| d.stop("Termínalo en su página de descarga"));
+                    pages.push(row);
+                }
+                Err(e) if is_cancelled(&e) => return finish(session, ui, cancelled()),
                 Err(e) => {
-                    diagnostics::write(&format!("instalar {}: {e:#}", tool.name()));
-                    failed.push(format!("{} ({e:#})", tool.name()));
+                    diagnostics::write(&format!("instalar {row}: {e:#}"));
+                    step(&ui, row, |d| d.stop("No se pudo instalar"));
+                    failed.push(format!("{row} ({e:#})"));
                 }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return finish(session, ui, cancelled());
             }
         }
 
         // Then the models, when installing everything.
         let mut models_error = None;
-        if only.is_none() {
-            let status_models = |text: String, p: f32| status(text, 0.75 + p * 0.25);
-            if let Err(e) = prepare_models(&profile, &settings, &status_models, &cancel) {
-                diagnostics::write(&format!("preparar modelos: {e:#}"));
-                models_error = Some(format!("{e:#}"));
+        if only.is_none()
+            && let Err(e) = prepare_models(&names, &ui, &cancel)
+        {
+            if is_cancelled(&e) {
+                return finish(session, ui, cancelled());
             }
+            diagnostics::write(&format!("preparar modelos: {e:#}"));
+            models_error = Some(format!("{e:#}"));
         }
 
-        let mut parts = Vec::new();
-        if !done.is_empty() {
-            parts.push(format!("Listo: {}.", done.join(", ")));
-        }
-        if !pages.is_empty() {
-            parts.push(format!(
-                "Abrí la página de descarga de {}: instálalo y pulsa «Volver a revisar».",
-                pages.join(", ")
-            ));
-        }
-        if !failed.is_empty() {
-            parts.push(format!("No se pudo instalar: {}.", failed.join("; ")));
-        }
-        if let Some(e) = models_error {
-            parts.push(format!("Modelos: {e}"));
-        } else if only.is_none() {
-            parts.push("Modelos listos.".into());
-        }
-        finish(session, ui, parts.join(" "));
+        failed.extend(models_error.map(|e| format!("Modelos ({e})")));
+        finish(session, ui, outcome(&done, &pages, &failed));
     });
 }

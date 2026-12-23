@@ -19,6 +19,8 @@ pub struct Session {
     pub cancel: Arc<AtomicBool>,
     pub running: bool,
     pub busy_setup: bool,
+    /// Apart from `cancel`: stopping a download does not stop the clips.
+    pub cancel_setup: Arc<AtomicBool>,
     /// Last job state, for the assistant's "how is it going?".
     pub job_status: String,
     pub job_progress: f32,

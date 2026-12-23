@@ -7,19 +7,25 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Result, ensure};
-use nexora_ui::{Action, Bindings, ClipResult, CueItem, EditorState, PreviewFrame, Ui};
+use nexora_ui::{
+    Action, Bindings, ClipResult, CueItem, EditorState, LookOf, PreviewFrame, Toast, Ui,
+};
 
 use crate::ai::whisper::Segment;
 use crate::app::session::{Shared, UiMutexExt};
-use crate::app::studio::is_video;
+use crate::app::studio::{self, is_video};
+use crate::app::{fonts, notice};
 use crate::infra::fsx::TempDir;
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, home};
 use crate::video::compose::{Composition, Picture};
 use crate::video::editor::Layout;
+use crate::video::history::{self, Past};
 use crate::video::media::{self, encoder::EncoderConfig};
 use crate::video::player::{self, Player};
+use crate::video::quality::Quality;
 use crate::video::recipe::{self, Recipe};
+use crate::video::subtitles::look::Look;
 use crate::video::subtitles::{self, Cue, Style};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
@@ -35,28 +41,38 @@ struct Opened {
     frame: (u32, u32),
     has_audio: bool,
     segments: Vec<Segment>,
-    layout: Layout,
+    /// The one the lines were made for.
+    style: Style,
+}
+
+fn style(e: &EditorState, frame: (u32, u32)) -> Style {
+    let layout = Layout::from_index(e.layout_index, e.camera_index);
+    Style::new(layout, frame).following(e.look.follow)
 }
 
 #[derive(Clone)]
 struct Editor {
     opened: Arc<Mutex<Option<Opened>>>,
     player: Arc<Player>,
+    /// Pixels the preview fills in the window.
+    screen: Arc<Mutex<(u32, u32)>>,
     cancel: Arc<AtomicBool>,
+    session: Shared,
 }
 
-fn lines(segments: &[Segment], layout: Layout, frame: (u32, u32)) -> Vec<CueItem> {
-    subtitles::cues(segments, Style::new(layout, frame))
+fn lines(segments: &[Segment], style: Style) -> Vec<CueItem> {
+    subtitles::cues(segments, style)
         .into_iter()
         .map(|c| CueItem {
             start: c.start,
             end: c.end,
             text: c.text,
+            words: c.words,
         })
         .collect()
 }
 
-fn composition(opened: &Opened, e: &EditorState) -> Composition {
+fn composition(opened: &Opened, e: &EditorState, screen: (u32, u32)) -> Composition {
     let cues = if e.subtitles { e.cues.as_slice() } else { &[] };
     Composition {
         source: opened.source.clone(),
@@ -65,16 +81,20 @@ fn composition(opened: &Opened, e: &EditorState) -> Composition {
         start: e.start,
         end: e.end,
         layout: Layout::from_index(e.layout_index, e.camera_index),
+        quality: Quality::from_index(e.quality_index),
+        screen,
         cues: cues
             .iter()
             .map(|c| Cue {
                 start: c.start,
                 end: c.end,
                 text: c.text.clone(),
+                words: c.words.clone(),
             })
             .collect(),
         text_size: e.text_size,
         text_position: e.text_position,
+        look: e.look.clone(),
         voice: e.voice,
         music: e.music.clone().map(|path| (path, e.music_volume)),
         picture: e.picture.clone().map(|path| Picture {
@@ -92,7 +112,7 @@ fn name(path: &Path) -> String {
 }
 
 /// Reads the video (and how the clip was made, if it was made here).
-fn read(path: &Path) -> Result<(Opened, EditorState)> {
+fn read(path: &Path, look: &Look) -> Result<(Opened, EditorState)> {
     let file = std::path::absolute(path)?;
     let made_here = recipe::load(&home::edits_dir(), &file);
     let source = made_here
@@ -107,11 +127,12 @@ fn read(path: &Path) -> Result<(Opened, EditorState)> {
         end: duration,
         layout: 0,
         camera: 1,
+        quality: 0,
         subtitles: true,
+        look: look.clone(),
         segments: Vec::new(),
     });
-    let layout = Layout::from_index(recipe.layout, recipe.camera);
-    let state = EditorState {
+    let mut state = EditorState {
         open: true,
         title: recipe.title,
         duration,
@@ -119,42 +140,47 @@ fn read(path: &Path) -> Result<(Opened, EditorState)> {
         end: recipe.end.clamp(0.0, duration),
         layout_index: recipe.layout,
         camera_index: recipe.camera,
+        quality_index: recipe.quality,
         subtitles: recipe.subtitles,
-        cues: lines(&recipe.segments, layout, frame),
+        look: (&recipe.look).into(),
         ..Default::default()
     };
+    let style = style(&state, frame);
+    state.cues = lines(&recipe.segments, style);
     let opened = Opened {
         has_audio: media::has_audio(&source),
         file,
         source,
         frame,
         segments: recipe.segments,
-        layout,
+        style,
     };
     Ok((opened, state))
 }
 
-fn fail(ui: &Ui, message: String) {
+/// Stops what it was doing and says why.
+fn fail(ui: &Ui, title: &str, error: &anyhow::Error) {
+    let toast = notice::failed(title, error);
     ui.update(move |st| {
         st.editor.loading = false;
         st.editor.exporting = false;
-        st.editor.failed = true;
-        st.editor.status = message;
+        st.editor.status.clear();
+        st.toast(toast);
     });
 }
 
 impl Editor {
     fn open(&self, path: PathBuf, ui: &Ui) {
+        let look = self.session.guard().settings.look.clone();
         ui.update(|st| {
             st.editor.loading = true;
             st.editor.playing = false;
-            st.editor.failed = false;
             st.editor.status = "Abriendo el video…".into();
         });
         let (editor, ui) = (self.clone(), ui.clone());
-        thread::spawn(move || match read(&path) {
+        thread::spawn(move || match read(&path, &look) {
             Ok((opened, mut state)) => {
-                let first = composition(&opened, &state);
+                let first = composition(&opened, &state, *editor.screen.guard());
                 *editor.opened.guard() = Some(opened);
                 ui.update(move |st| {
                     state.cues_version = st.editor.cues_version + 1;
@@ -164,7 +190,7 @@ impl Editor {
             }
             Err(e) => {
                 diagnostics::write(&format!("abrir en el editor: {e:#}"));
-                fail(&ui, format!("No se pudo abrir ese video: {e:#}"));
+                fail(&ui, "No se pudo abrir ese video", &e);
             }
         });
     }
@@ -173,16 +199,15 @@ impl Editor {
     fn refresh(&self, state: &EditorState, ui: &Ui) {
         let mut guard = self.opened.guard();
         let Some(opened) = guard.as_mut() else { return };
-        let layout = Layout::from_index(state.layout_index, state.camera_index);
-        let mut composition = composition(opened, state);
-        if layout != opened.layout {
-            opened.layout = layout;
-            // Lines are shorter in a vertical video. Corrected ones are left as they are.
+        let style = style(state, opened.frame);
+        let mut composition = composition(opened, state, *self.screen.guard());
+        if style != opened.style {
+            opened.style = style;
+            // Lines are shorter in a vertical video and when they follow the voice. Corrected ones are left as they are.
             if !state.cues_edited && !opened.segments.is_empty() {
-                let cues = lines(&opened.segments, layout, opened.frame);
+                let cues = lines(&opened.segments, style);
                 if state.subtitles {
-                    composition.cues =
-                        subtitles::cues(&opened.segments, Style::new(layout, opened.frame));
+                    composition.cues = subtitles::cues(&opened.segments, style);
                 }
                 ui.update(move |st| {
                     st.editor.cues = cues;
@@ -207,17 +232,16 @@ impl Editor {
                 media::frame_size(&path).is_ok()
             };
             ui.clone().update(move |st| {
-                let e = &mut st.editor;
-                e.failed = !valid;
                 if !valid {
-                    e.status = if music {
-                        "Ese archivo no tiene sonido que se pueda usar.".into()
+                    let title = if music {
+                        "Ese archivo no tiene sonido"
                     } else {
-                        "Ese archivo no es una imagen que se pueda usar.".into()
+                        "Ese archivo no es una imagen"
                     };
+                    st.toast(Toast::failed(title).text("Prueba con otro archivo"));
                     return;
                 }
-                e.status.clear();
+                let e = &mut st.editor;
                 if music {
                     e.music = Some(path);
                 } else {
@@ -243,57 +267,80 @@ impl Editor {
                 let music = AUDIO_EXTENSIONS.contains(&extension.as_str());
                 self.import(path.clone(), music, ui);
             } else {
-                fail(
-                    ui,
-                    "Primero abre un video; después agrega la música o la imagen.".into(),
-                );
+                ui.update(|st| {
+                    st.toast(
+                        Toast::need("Primero abre un video")
+                            .text("Después agrega la música o la imagen"),
+                    )
+                });
             }
         }
     }
 
-    fn export(&self, state: &EditorState, session: &Shared, ui: &Ui) {
+    fn export(&self, state: &EditorState, ui: &Ui) {
         let Some(opened) = self.opened.guard().clone() else {
             return;
         };
-        let Some(encoder) = session.guard().encoder.clone() else {
-            fail(
-                ui,
-                "Todavía se está analizando el equipo; espera unos segundos.".into(),
-            );
+        let Some(encoder) = self.session.guard().encoder.clone() else {
+            let toast =
+                notice::blocked("Todavía se está analizando el equipo; espera unos segundos");
+            ui.update(move |st| st.toast(toast));
             return;
         };
-        let composition = composition(&opened, state);
+        let composition = composition(&opened, state, *self.screen.guard());
         let title = format!("{} (editado)", state.title);
         let (cancel, ui) = (self.cancel.clone(), ui.clone());
         cancel.store(false, Ordering::Relaxed);
         ui.update(|st| {
             st.editor.exporting = true;
             st.editor.exported = None;
-            st.editor.failed = false;
             st.editor.status = "Guardando el video…".into();
         });
         thread::spawn(move || {
             let out = free_name(&opened.file);
             match write_video(&composition, &encoder, &out, &cancel) {
-                Ok(()) => ui.update(move |st| {
-                    st.studio.results.push(ClipResult {
-                        title,
-                        source: name(&opened.source),
-                        secs: composition.length().round() as u32,
-                        note: String::new(),
-                        path: out.clone(),
-                    });
-                    st.editor.exporting = false;
-                    st.editor.status = format!("Guardado como {}", name(&out));
-                    st.editor.exported = Some(out);
-                }),
+                Ok(()) => {
+                    history::add(
+                        &home::history_file(),
+                        Past {
+                            path: out.clone(),
+                            title: title.clone(),
+                            source: name(&opened.source),
+                            secs: composition.length(),
+                            score: None,
+                            note: String::new(),
+                            words: recipe::spoken(&home::edits_dir(), &out),
+                            made: history::now(),
+                        },
+                    );
+                    ui.update(move |st| {
+                        st.studio.results.push(ClipResult {
+                            title,
+                            source: name(&opened.source),
+                            secs: composition.length().round() as u32,
+                            score: None,
+                            note: String::new(),
+                            path: out.clone(),
+                            answer: None,
+                        });
+                        st.editor.exporting = false;
+                        st.editor.status.clear();
+                        st.toast(
+                            Toast::done("Video guardado")
+                                .text(name(&out))
+                                .act("Ver", Action::EditorPlayExport),
+                        );
+                        st.editor.exported = Some(out);
+                    })
+                }
                 Err(e) if is_cancelled(&e) => ui.update(|st| {
                     st.editor.exporting = false;
-                    st.editor.status = "Cancelado: no se guardó nada.".into();
+                    st.editor.status.clear();
+                    st.toast(Toast::info("Cancelado: no se guardó nada"));
                 }),
                 Err(e) => {
                     diagnostics::write(&format!("guardar la edición: {e:#}"));
-                    fail(&ui, format!("No se pudo guardar: {e:#}"));
+                    fail(&ui, "No se pudo guardar el video", &e);
                 }
             }
         });
@@ -372,8 +419,7 @@ fn new_player(ui: &Ui) -> Player {
         }),
         player::Event::Failed(message) => ui.update(move |st| {
             st.editor.playing = false;
-            st.editor.failed = true;
-            st.editor.status = message;
+            st.toast(Toast::failed("No se pudo reproducir").text(message));
         }),
     })
 }
@@ -382,29 +428,49 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
     let editor = Editor {
         opened: Arc::default(),
         player: Arc::new(new_player(ui)),
+        // Until the window is drawn and tells its own.
+        screen: Arc::new(Mutex::new((1280, 960))),
         cancel: Arc::default(),
+        session,
     };
+    fonts::load(ui);
 
     // `NEXORA_EDIT=video.mp4` opens it at start-up (screenshots, support).
     if let Some(path) = std::env::var_os("NEXORA_EDIT") {
         editor.open(path.into(), ui);
     }
+    // `NEXORA_CLIPS=video.mp4` puts it in the list of "Crear clips", for the same reasons.
+    if let Some(path) = std::env::var_os("NEXORA_CLIPS") {
+        studio::add_videos(&editor.session, ui, &[path.into()]);
+    }
 
     bindings.on(move |action, state, ui| {
         match action {
-            Action::EditClip(index) => {
-                if let Some(clip) = state.studio.results.get(*index)
-                    && !state.editor.exporting
-                {
-                    editor.open(clip.path.clone(), ui);
+            Action::EditClip(clip) => {
+                if !state.editor.exporting {
+                    editor.open(clip.clone(), ui);
                 }
             }
             Action::EditVideo(path) => editor.open(path.clone(), ui),
+            Action::AddFont(path, LookOf::Editor) => {
+                let editor = editor.clone();
+                fonts::add(path.clone(), ui, move |font, ui| {
+                    let ui2 = ui.clone();
+                    ui.update(move |st| {
+                        st.editor.look.font = font;
+                        editor.refresh(&st.editor, &ui2);
+                    });
+                });
+            }
             Action::EditorChanged => editor.refresh(&state.editor, ui),
+            Action::EditorScreen(width, height) => {
+                *editor.screen.guard() = (*width, *height);
+                editor.refresh(&state.editor, ui);
+            }
             Action::EditorMusic(path) => editor.import(path.clone(), true, ui),
             Action::EditorPicture(path) => editor.import(path.clone(), false, ui),
             Action::EditorImport(paths) => editor.drop_files(paths, &state.editor, ui),
-            Action::EditorExport => editor.export(&state.editor, &session, ui),
+            Action::EditorExport => editor.export(&state.editor, ui),
             Action::EditorCancelExport => editor.cancel.store(true, Ordering::Relaxed),
             Action::EditorPlayExport => {
                 if let Some(path) = &state.editor.exported {

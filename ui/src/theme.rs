@@ -1,36 +1,42 @@
-//! Dark theme: one place for every colour and size the views use.
+//! Dark theme: one place for every colour and size the views use. An editing room:
+//! neutral greys, so the video carries the colour, and the orange of the wax pencil that
+//! marked the cuts on film. The accent only shows what is chosen or matters most.
 
 /// Window background (behind the pages).
-pub const BACKGROUND: u32 = 0x0f1115;
+pub const BACKGROUND: u32 = 0x141415;
 /// Left navigation bar.
-pub const SIDEBAR: u32 = 0x13161c;
+pub const SIDEBAR: u32 = 0x0f0f10;
 /// Cards.
-pub const PANEL: u32 = 0x181b22;
+pub const PANEL: u32 = 0x1a1a1c;
 /// Controls on a card (buttons, inputs, list rows).
-pub const RAISED: u32 = 0x20242d;
-pub const HOVER: u32 = 0x2a2f3a;
-pub const BORDER: u32 = 0x262b35;
+pub const RAISED: u32 = 0x242426;
+pub const HOVER: u32 = 0x303033;
+pub const BORDER: u32 = 0x2b2b2d;
 
-pub const TEXT: u32 = 0xe8eaef;
-pub const MUTED: u32 = 0x8b93a1;
-pub const FAINT: u32 = 0x5d6573;
+pub const TEXT: u32 = 0xededed;
+pub const MUTED: u32 = 0xa1a1a6;
+pub const FAINT: u32 = 0x85858b;
 
-pub const ACCENT: u32 = 0x7c5cff;
-pub const ACCENT_HOVER: u32 = 0x8f74ff;
-/// Accent-tinted background (active tab, selected option).
-pub const ACCENT_SOFT: u32 = 0x221d3f;
+/// The main button of an area, and the text on it.
+pub const PRIMARY: u32 = 0xe6e6e6;
+pub const PRIMARY_HOVER: u32 = 0xffffff;
+pub const ON_PRIMARY: u32 = 0x171717;
 
-pub const OK: u32 = 0x3fb950;
-pub const OK_SOFT: u32 = 0x14291b;
-pub const WARN: u32 = 0xd29922;
-pub const WARN_SOFT: u32 = 0x2e2410;
-pub const ERROR: u32 = 0xf85149;
-pub const ERROR_SOFT: u32 = 0x35181a;
+pub const ACCENT: u32 = 0xf08a4b;
+/// Text and icons on the accent.
+pub const ON_ACCENT: u32 = 0x1d120b;
+
+pub const OK: u32 = 0x4cc38a;
+pub const WARN: u32 = 0xe3c04f;
+pub const ERROR: u32 = 0xf2696d;
+pub const ERROR_SOFT: u32 = 0x2c1d1e;
 
 /// Width of the navigation bar.
-pub const SIDEBAR_WIDTH: f32 = 230.0;
+pub const SIDEBAR_WIDTH: f32 = 232.0;
+/// Width of the navigation bar when it only shows icons.
+pub const RAIL_WIDTH: f32 = 60.0;
 /// Height of buttons and text fields, so they line up.
-pub const CONTROL_HEIGHT: f32 = 34.0;
+pub const CONTROL_HEIGHT: f32 = 36.0;
 
 /// Colour family of a badge or banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,14 +49,13 @@ pub enum Tone {
 }
 
 impl Tone {
-    /// (text, background) colours.
-    pub fn colors(self) -> (u32, u32) {
+    pub fn color(self) -> u32 {
         match self {
-            Tone::Neutral => (MUTED, RAISED),
-            Tone::Accent => (ACCENT_HOVER, ACCENT_SOFT),
-            Tone::Ok => (OK, OK_SOFT),
-            Tone::Warn => (WARN, WARN_SOFT),
-            Tone::Error => (ERROR, ERROR_SOFT),
+            Tone::Neutral => MUTED,
+            Tone::Accent => ACCENT,
+            Tone::Ok => OK,
+            Tone::Warn => WARN,
+            Tone::Error => ERROR,
         }
     }
 }

@@ -17,9 +17,10 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use nexora_ui::{Action, Bindings, Ui};
+use nexora_ui::{Action, Bindings, Download, Toast, Ui};
 use sha2::{Digest, Sha256};
 
+use crate::app::notice;
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::{diagnostics, download};
 
@@ -210,24 +211,18 @@ fn check_in_background(session: Shared, ui: Ui, quiet: bool) {
             st.update.status = "Buscando actualizaciones…".into();
         });
         let result = check();
-        let (available, notes, status) = match &result {
+        let (available, notes, toast) = match &result {
             Ok(Some(r)) => (
                 Some(r.version.clone()),
                 r.notes.clone(),
-                format!("Hay una versión nueva: {}", r.version),
+                Toast::info(format!("Hay una versión nueva: {}", r.version))
+                    .act("Actualizar ahora", Action::InstallUpdate),
             ),
-            Ok(None) => (None, String::new(), "Tienes la última versión.".into()),
+            Ok(None) => (None, String::new(), Toast::done("Tienes la última versión")),
             Err(e) => {
                 diagnostics::write(&format!("actualización: {e:#}"));
-                (
-                    None,
-                    String::new(),
-                    if quiet {
-                        String::new()
-                    } else {
-                        format!("{e:#}")
-                    },
-                )
+                let toast = notice::failed("No se pudo buscar la actualización", e);
+                (None, String::new(), toast)
             }
         };
         session.guard().pending_update = result.ok().flatten();
@@ -235,7 +230,11 @@ fn check_in_background(session: Shared, ui: Ui, quiet: bool) {
             st.update.busy = false;
             st.update.available = available;
             st.update.notes = notes;
-            st.update.status = status;
+            st.update.status.clear();
+            // The one at the start is not asked for: the bar already tells if there is one.
+            if !quiet {
+                st.toast(toast);
+            }
         });
     });
 }
@@ -256,45 +255,54 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     return true;
                 };
                 if session.guard().running {
-                    ui.update(|st| {
-                        st.update.status =
-                            "Espera a que terminen los clips en curso para actualizar.".into()
-                    });
+                    let toast = notice::blocked("Espera a que terminen los clips para actualizar");
+                    ui.update(move |st| st.toast(toast));
                     return true;
                 }
                 let ui = ui.clone();
-                ui.update(|st| {
+                let name = format!("Nexora {}", release.version);
+                let download = Download::working(name, "Conectando…");
+                ui.update(move |st| {
                     st.update.busy = true;
-                    st.update.progress = 0.0;
-                    st.update.status = "Descargando la nueva versión…".into();
+                    st.update.status.clear();
+                    st.update.download = Some(download);
                 });
                 thread::spawn(move || {
                     let progress = |mb: u64, total: u64| {
-                        let fraction = if total > 0 { mb as f32 / total as f32 } else { 0.5 };
                         ui.update(move |st| {
-                            st.update.progress = fraction;
-                            st.update.status = format!("Descargando: {mb} / {total} MB");
+                            if let Some(d) = &mut st.update.download {
+                                d.measure(mb, total);
+                            }
                         });
                     };
                     match install(&release, &progress) {
                         Ok(exe) => {
                             diagnostics::write(&format!("actualizado a {}", release.version));
-                            ui.update(|st| st.update.status = "Reiniciando Nexora…".into());
+                            ui.update(|st| {
+                                st.update.download = None;
+                                st.update.status = "Reiniciando Nexora…".into();
+                            });
                             let args: Vec<String> = std::env::args().skip(1).collect();
                             if std::process::Command::new(&exe).args(args).spawn().is_ok() {
                                 std::process::exit(0);
                             }
                             ui.update(|st| {
                                 st.update.busy = false;
-                                st.update.status =
-                                    "Actualizado. Cierra y vuelve a abrir Nexora para usar la nueva versión.".into();
+                                st.update.status.clear();
+                                st.toast(Toast::need("Nexora ya está actualizada").text(
+                                    "Ciérrala y vuelve a abrirla para usar la versión nueva",
+                                ));
                             });
                         }
                         Err(e) => {
                             diagnostics::write(&format!("actualización: {e:#}"));
+                            let toast = notice::failed("No se pudo actualizar", &e)
+                                .act("Reintentar", Action::InstallUpdate);
                             ui.update(move |st| {
                                 st.update.busy = false;
-                                st.update.status = format!("No se pudo actualizar: {e:#}");
+                                st.update.download = None;
+                                st.update.status.clear();
+                                st.toast(toast);
                             });
                         }
                     }

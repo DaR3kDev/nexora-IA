@@ -9,7 +9,10 @@ use crate::ai::Ollama;
 use crate::ai::models;
 use crate::ai::providers;
 use crate::ai::whisper::Whisper;
-use crate::system::profile::{FALLBACK_OLLAMA_MODEL, Profile};
+use crate::infra::diagnostics;
+use crate::infra::process::is_cancelled;
+use crate::system::hardware;
+use crate::system::profile::Profile;
 use crate::video::media;
 
 pub struct Ready {
@@ -42,10 +45,25 @@ pub fn check(
             choose_model(ollama, job, profile, out)?
         }
     };
-    let whisper_name = job
-        .whisper_model
-        .clone()
-        .unwrap_or_else(|| profile.whisper_model.clone());
+    let whisper_name = match &job.whisper_model {
+        Some(name) => name.clone(),
+        None => {
+            // The recommended one is downloaded if it is missing; a lighter one is only for
+            // when it does not fit now.
+            let name = Some(&profile.whisper_model)
+                .filter(|name| models::whisper_installed(name))
+                .and_then(|_| {
+                    profile.best_voice(&models::whisper_installed, hardware::free_ram_mb())
+                })
+                .unwrap_or(&profile.whisper_model);
+            if name != profile.whisper_model {
+                out.log(format!(
+                    "Voz: se usa '{name}', que ya tienes y cabe en la memoria libre."
+                ));
+            }
+            name.to_string()
+        }
+    };
     if !models::whisper_installed(&whisper_name) {
         out.log(format!(
             "Descargando modelo de Whisper '{whisper_name}' (solo la primera vez)…"
@@ -62,6 +80,24 @@ pub fn check(
         profile.whisper_threads,
         profile.whisper_gpu,
     )?;
+    if !models::silence_path().is_file() {
+        out.log("Descargando el detector de silencios (menos de 1 MB, solo la primera vez)…");
+    }
+    let whisper = match models::download_silence(cancel) {
+        Ok(model) => whisper.skipping_silence(model),
+        Err(e) if is_cancelled(&e) => return Err(e),
+        // Without internet it transcribes as always.
+        Err(e) => {
+            diagnostics::write(&format!("{e:#}"));
+            out.log("Aviso: sin el detector de silencios, Whisper puede inventar frases donde nadie habla.");
+            whisper
+        }
+    };
+    let whisper = if profile.whisper_vulkan {
+        whisper.with_vulkan()
+    } else {
+        whisper
+    };
     Ok(Ready {
         llm,
         whisper,
@@ -69,7 +105,7 @@ pub fn check(
     })
 }
 
-/// Picks the LLM: the user's choice, else the profile's if installed, else the fallback.
+/// Picks the LLM: the user's choice, else the best installed one for this computer now.
 fn choose_model(ollama: &Ollama, job: &Job, profile: &Profile, out: &Emitter) -> Result<String> {
     if let Some(model) = job.ollama_model.as_deref().filter(|m| !m.trim().is_empty()) {
         return Ok(model.trim().to_string());
@@ -80,15 +116,26 @@ fn choose_model(ollama: &Ollama, job: &Job, profile: &Profile, out: &Emitter) ->
             .iter()
             .any(|i| i == m || i.strip_suffix(":latest") == Some(m))
     };
-    if has(&profile.ollama_model) {
-        return Ok(profile.ollama_model.clone());
-    }
-    if has(FALLBACK_OLLAMA_MODEL) {
-        out.log(format!(
-            "El modelo recomendado '{}' no está instalado; se usa '{FALLBACK_OLLAMA_MODEL}'.",
-            profile.ollama_model
-        ));
-        return Ok(FALLBACK_OLLAMA_MODEL.into());
+    let free = hardware::free_ram_mb();
+    if let Some(model) = profile.best_llm(&has, free) {
+        if !has(&profile.ollama_model) {
+            out.log(format!(
+                "El modelo recomendado '{}' no está instalado; se usa '{model}'.",
+                profile.ollama_model
+            ));
+        } else if model != profile.ollama_model {
+            out.log(format!(
+                "Hay poca memoria libre: se usa '{model}' en lugar de '{}'.",
+                profile.ollama_model
+            ));
+        }
+        if let Some(mb) = profile.short_of_ram(model, free) {
+            out.log(format!(
+                "Aviso: faltan unos {:.1} GB de memoria libre. Cierra otros programas para que no vaya lento.",
+                mb as f64 / 1024.0
+            ));
+        }
+        return Ok(model.into());
     }
     if let Some(any) = installed
         .iter()

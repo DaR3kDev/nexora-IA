@@ -5,33 +5,21 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
+use crate::layout::{Side, column};
+use crate::markdown::{markdown, without_title};
 use crate::state::{Action, SkillItem};
 use crate::theme::{self, Tone};
-use crate::widgets::{badge, button, caption, card, checkbox, danger_button, segmented};
+use crate::widgets::{
+    badge, button, caption, checkbox, danger_button, empty, field, list_row, pane, segmented,
+};
 use crate::window::MainWindow;
 
 const PAGES: [&str; 2] = ["Mis skills", "Buscar en GitHub"];
+const VIEWS: [&str; 2] = ["Vista normal", "Markdown"];
 
 /// A list row that can be clicked.
 fn row(id: ElementId, active: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .border_1()
-        .cursor_pointer()
-        .bg(rgb(if active {
-            theme::ACCENT_SOFT
-        } else {
-            theme::RAISED
-        }))
-        .border_color(rgb(if active { theme::ACCENT } else { theme::BORDER }))
-        .hover(|s| s.border_color(rgb(theme::ACCENT)))
+    list_row(id, active).flex().flex_col().gap_1()
 }
 
 /// A bold name and, under it, up to two lines of explanation.
@@ -66,15 +54,34 @@ impl MainWindow {
     }
 
     /// Saves pending changes, so that opening another skill never loses them.
+    /// Saves what was written; what the AI proposed is only saved with the button.
     pub(crate) fn save_skill(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.skill_proposed) {
+            self.skill_loaded = None;
+            return;
+        }
         if let Some(skill) = self.edited_skill(cx) {
             self.dispatch(Action::SaveSkill(skill));
             cx.notify();
         }
     }
 
-    /// Puts the selected skill in the fields.
+    /// Puts the selected skill in the fields, or what the AI proposes for it.
     fn load_skill(&mut self, cx: &mut Context<Self>) {
+        self.load_selected(cx);
+        let loaded = self.skill_loaded.clone();
+        let ready = self
+            .state
+            .skills
+            .proposal
+            .take_if(|(id, _)| loaded.as_ref() == Some(id));
+        if let Some((_, body)) = ready {
+            self.skill_body.update(cx, |i, cx| i.set_text(body, cx));
+            self.skill_proposed = true;
+        }
+    }
+
+    fn load_selected(&mut self, cx: &mut Context<Self>) {
         let Some(skill) = self.selected_skill().cloned() else {
             self.skill_loaded = None;
             return;
@@ -126,6 +133,8 @@ impl MainWindow {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save_skill(cx);
                             this.state.skills.selected = Some(id.clone());
+                            this.skill_raw = false;
+                            this.pane = 1;
                             cx.notify();
                         }))
                         .child(
@@ -140,9 +149,14 @@ impl MainWindow {
                                     badge("Apagada", Tone::Neutral)
                                 }),
                         )
-                        .child(caption(skill.description.clone()).line_clamp(2))
+                        .child(
+                            caption(skill.description.clone())
+                                .line_clamp(2)
+                                .text_ellipsis(),
+                        )
                     })),
             )
+            .child(self.learned(cx))
             .child(button(
                 "new-skill",
                 "Crear una skill",
@@ -151,9 +165,52 @@ impl MainWindow {
                 cx.listener(|this, _, _, cx| {
                     this.save_skill(cx);
                     this.dispatch(Action::NewSkill);
+                    // It is empty: the first thing is to write it.
+                    this.skill_raw = true;
+                    this.pane = 1;
                     cx.notify();
                 }),
             ))
+            .into_any_element()
+    }
+
+    /// What the AI knows from the answers about other clips.
+    fn learned(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (good, bad) = self.state.skills.learned;
+        let text = if good + bad == 0 {
+            "La IA aprende de los momentos que quitas o recuperas antes de cortar, y de si marcas que un clip te sirve. Desde 2 de cada tipo, la IA empieza a elegir según tu gusto.".to_string()
+        } else {
+            format!(
+                "Aprendido de ti: {good} clip(s) que te sirvieron y {bad} que no. La IA lo lee en cada video, y «Mejorar con IA» lo convierte en reglas."
+            )
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(caption(text).flex_1().min_w_0())
+            .when(good + bad > 0, |d| {
+                d.child(button(
+                    "forget-taste",
+                    if self.confirming == Some(("taste", 0)) {
+                        "Sí, olvidarlo"
+                    } else {
+                        "Olvidar"
+                    },
+                    false,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        if this.confirmed(("taste", 0)) {
+                            this.dispatch(Action::ForgetTaste);
+                        }
+                        cx.notify();
+                    }),
+                ))
+            })
             .into_any_element()
     }
 
@@ -218,6 +275,7 @@ impl MainWindow {
                             cx.listener(move |this, _, _, cx| {
                                 this.save_skill(cx);
                                 this.dispatch(Action::DownloadSkill(i));
+                                this.skill_raw = false;
                                 cx.notify();
                             }),
                         ))
@@ -238,9 +296,13 @@ impl MainWindow {
                             .items_center()
                             .gap_2()
                             .child(title(repo.name.clone()))
-                            .child(caption(format!("★ {}", repo.stars))),
+                            .child(caption(format!("{} estrellas", repo.stars))),
                     )
-                    .child(caption(repo.description.clone()).line_clamp(2))
+                    .child(
+                        caption(repo.description.clone())
+                            .line_clamp(2)
+                            .text_ellipsis(),
+                    )
             }));
         }
         div()
@@ -264,35 +326,93 @@ impl MainWindow {
                     )),
             )
             .child(caption(
-                "Escribe un tema (video, tiktok, gaming…) o pega el enlace de un repositorio.",
+                "Escribe un tema (video, tiktok, gaming…) o pega el enlace de un repositorio",
             ))
             .child(list)
             .into_any_element()
     }
 
+    /// The open skill as a page to read. It follows the fields, so what is being written,
+    /// or what the AI proposes, is read here before saving it.
+    fn skill_reader(&self, cx: &Context<Self>) -> AnyElement {
+        let name = self.skill_name.read(cx).text();
+        let description = self.skill_description.read(cx).text();
+        let body = self.skill_body.read(cx).text();
+        let id = self.skill_loaded.clone().unwrap_or_default();
+        div()
+            // Another skill starts at its top.
+            .id(ElementId::Name(format!("skill-reader-{id}").into()))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .pr_3()
+                    .pb_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(description),
+                            ),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(theme::BORDER)))
+                    .child(markdown("skill-body", without_title(&body, &name))),
+            )
+            .into_any_element()
+    }
+
+    /// The same skill as it is kept, to change it.
+    fn skill_fields(&self) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(field("Nombre", self.skill_name.clone()))
+            .child(field("Para qué sirve", self.skill_description.clone()))
+            .child(caption(
+                "Pasos que debe seguir la IA. «##» hace un título y «-» un punto de una lista",
+            ))
+            .child(div().flex_1().min_h_0().child(self.skill_body.clone()))
+            .into_any_element()
+    }
+
     fn skill_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(skill) = self.selected_skill() else {
-            return card()
-                .flex_1()
-                .h_full()
-                .justify_center()
-                .items_center()
-                .child(caption("Elige una skill para verla y editarla."))
+            return pane()
+                .child(empty(
+                    "Ninguna skill abierta",
+                    "Elige una de la lista para leerla o editarla",
+                ))
                 .into_any_element();
         };
         let changed = self.edited_skill(cx).is_some();
         let id = skill.id.clone();
         let source = skill.source.clone();
-        card()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+        column(860.)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
-                    .child(div().flex_1().child(checkbox(
+                    .child(div().flex_1().min_w(px(200.)).child(checkbox(
                         "skill-active",
                         "Usarla al crear clips",
                         skill.active,
@@ -304,6 +424,21 @@ impl MainWindow {
                                 view.update(cx, |this, cx| {
                                     this.save_skill(cx);
                                     this.dispatch(Action::SetSkillActive(id.clone(), on));
+                                    cx.notify();
+                                })
+                            }
+                        },
+                    )))
+                    .child(div().w(px(240.)).child(segmented(
+                        "skill-view",
+                        &VIEWS,
+                        self.skill_raw as usize,
+                        true,
+                        {
+                            let view = cx.entity();
+                            move |i, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.skill_raw = i == 1;
                                     cx.notify();
                                 })
                             }
@@ -326,15 +461,15 @@ impl MainWindow {
                     "La escribió otra persona: léela antes de activarla. La IA seguirá lo que dice.",
                 ))
             })
-            .child(caption("Nombre"))
-            .child(self.skill_name.clone())
-            .child(caption("Para qué sirve"))
-            .child(self.skill_description.clone())
-            .child(caption("Paso a paso que debe seguir la IA"))
-            .child(div().flex_1().min_h_0().child(self.skill_body.clone()))
+            .child(if self.skill_raw {
+                self.skill_fields()
+            } else {
+                self.skill_reader(cx)
+            })
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(button(
@@ -342,8 +477,42 @@ impl MainWindow {
                         "Guardar",
                         true,
                         changed,
-                        cx.listener(|this, _, _, cx| this.save_skill(cx)),
+                        cx.listener(|this, _, _, cx| {
+                            this.skill_proposed = false;
+                            this.save_skill(cx)
+                        }),
                     ))
+                    .child(if self.skill_proposed {
+                        button(
+                            "discard-proposal",
+                            "Descartar propuesta",
+                            false,
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.save_skill(cx);
+                                this.state.skills.status.clear();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        button(
+                            "improve-skill",
+                            "Mejorar con IA",
+                            false,
+                            !self.state.skills.busy,
+                            cx.listener(|this, _, _, cx| {
+                                this.save_skill(cx);
+                                let current = this.selected_skill().cloned();
+                                if let Some(mut skill) = current {
+                                    skill.body = this.skill_body.read(cx).text();
+                                    this.dispatch(Action::ImproveSkill(skill));
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                    })
                     .child(div().flex_1())
                     .child(danger_button(
                         "delete-skill",
@@ -369,10 +538,7 @@ impl MainWindow {
         self.load_skill(cx);
         let s = &self.state.skills;
         let view = cx.entity();
-        let left = card()
-            .flex_shrink_0()
-            .w(px(400.))
-            .h_full()
+        let left = pane()
             .child(segmented(
                 "skills-page",
                 &PAGES,
@@ -389,7 +555,7 @@ impl MainWindow {
                 d.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(if s.failed { theme::ERROR } else { theme::MUTED }))
+                        .text_color(rgb(theme::MUTED))
                         .child(s.status.clone()),
                 )
             })
@@ -398,12 +564,7 @@ impl MainWindow {
             } else {
                 self.github_panel(cx)
             });
-        div()
-            .size_full()
-            .flex()
-            .gap_4()
-            .child(left)
-            .child(self.skill_editor(cx))
-            .into_any_element()
+        let parts = [left.into_any_element(), self.skill_editor(cx)];
+        self.panes(["Skills", "Leer y editar"], parts, Side::First, 0.4, cx)
     }
 }

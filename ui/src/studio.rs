@@ -1,16 +1,47 @@
 //! "Crear clips" page: videos, edit options, run/cancel, progress and log.
 
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, IntoElement, ParentElement, PathPromptOptions,
-    Styled, div, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, ElementId, FontWeight, IntoElement, ParentElement, PathPromptOptions,
+    Styled, Window, div, prelude::*, px, rgb, transparent_black,
 };
 
-use crate::state::{Action, CAMERA_POSITIONS, DURATIONS, LAYOUTS};
+use crate::download::download_row;
+use crate::history::thumb;
+use crate::icons::icon;
+use crate::layout::Side;
+use crate::state::{
+    Action, CAMERA_POSITIONS, CLIP_COUNTS, CLIP_REASONS, ClipResult, DURATIONS, LAYOUTS,
+    MICROPHONES, QUALITIES, QUALITY_HINT,
+};
+use crate::text_look::LookOf;
 use crate::theme;
 use crate::widgets::{
-    button, caption, card, checkbox, danger_button, progress_bar, segmented, step,
+    Reachable, block, button, button_with_key, caption, checkbox, cut_marks, danger_button,
+    divided, empty, field, icon_button, key_cap, moments, progress_bar, quiet_button, segmented,
+    small_button, step,
 };
-use crate::window::{MainWindow, Tab};
+use crate::window::{GENERATE_KEY, MainWindow, OPEN_KEY, Tab};
+use crate::work::WorkTab;
+
+/// The outline of a format, while there is no video to show it with.
+fn shape(layout: usize, active: bool) -> Div {
+    let (width, height) = [(44., 34.), (52., 29.), (29., 52.), (29., 52.)][layout.min(3)];
+    let color = rgb(if active { theme::TEXT } else { theme::FAINT });
+    div()
+        .w(px(width))
+        .h(px(height))
+        .rounded_sm()
+        .border_1()
+        .border_color(color)
+        .when(layout == 0, |d| d.border_dashed())
+        // The camera above and the game below.
+        .when(layout == 3, |d| {
+            d.child(div().h(px(19.)).border_b_1().border_color(color))
+        })
+}
+
+/// Share of the page for the options.
+const SIDE: f32 = 0.42;
 
 impl MainWindow {
     fn pick_videos(&mut self, cx: &mut Context<Self>) {
@@ -29,6 +60,29 @@ impl MainWindow {
             }
         })
         .detach();
+    }
+
+    /// Ctrl+O: a video for the editor if it is open, videos for clips otherwise.
+    pub(crate) fn open_videos(&mut self, cx: &mut Context<Self>) {
+        if self.tab == Tab::Edit {
+            self.pick_editor_video(cx);
+        } else if !self.state.studio.running {
+            self.go_to(Tab::Studio, cx);
+            self.pick_videos(cx);
+        }
+    }
+
+    fn can_generate(&self) -> bool {
+        let s = &self.state.studio;
+        s.ready && !s.running && !s.videos.is_empty()
+    }
+
+    pub(crate) fn generate(&mut self, cx: &mut Context<Self>) {
+        if self.can_generate() {
+            self.pane = 1;
+            self.dispatch(Action::Start);
+            cx.notify();
+        }
     }
 
     fn pick_output(&mut self, cx: &mut Context<Self>) {
@@ -61,11 +115,11 @@ impl MainWindow {
                 .flex_col()
                 .items_center()
                 .gap_1()
-                .py_5()
-                .rounded_lg()
+                .relative()
+                .py_8()
                 .border_1()
-                .border_dashed()
-                .border_color(rgb(theme::HOVER))
+                .border_color(transparent_black())
+                .reachable()
                 .cursor_pointer()
                 .hover(|d| d.bg(rgb(theme::RAISED)))
                 .on_click(cx.listener(|this, _, _, cx| this.pick_videos(cx)))
@@ -74,7 +128,15 @@ impl MainWindow {
                         .text_sm()
                         .child("Arrastra aquí tus videos o una carpeta"),
                 )
-                .child(caption("o haz clic para elegirlos"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(caption("o haz clic para elegirlos"))
+                        .child(key_cap(OPEN_KEY, theme::MUTED)),
+                )
+                .children(cut_marks())
                 .into_any_element();
         }
         div()
@@ -113,21 +175,18 @@ impl MainWindow {
                         let remove = div()
                             .id(ElementId::NamedInteger("remove".into(), i as u64))
                             .flex_shrink_0()
-                            .size(px(26.))
+                            .size(px(28.))
                             .rounded_md()
                             .flex()
                             .justify_center()
                             .items_center()
-                            .text_color(rgb(theme::MUTED))
-                            .child("×");
+                            .child(icon("close").text_color(rgb(theme::MUTED)));
                         if running {
                             remove.opacity(0.3)
                         } else {
                             remove
                                 .cursor_pointer()
-                                .hover(|d| {
-                                    d.bg(rgb(theme::ERROR_SOFT)).text_color(rgb(theme::ERROR))
-                                })
+                                .hover(|d| d.bg(rgb(theme::ERROR_SOFT)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(Action::RemoveVideo(i));
                                     cx.notify();
@@ -138,124 +197,247 @@ impl MainWindow {
             .into_any_element()
     }
 
+    /// "¿Te sirve?": the answer teaches the AI what to look for in the next videos.
+    fn clip_answer(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(clip) = self.state.studio.results.get(i) else {
+            return div().into_any_element();
+        };
+        let current = clip.answer;
+        let option = |n: usize, label: &'static str, active: bool, value| {
+            let clip = clip.path.clone();
+            div()
+                .id(ElementId::NamedInteger(
+                    "answer".into(),
+                    (i * 10 + n) as u64,
+                ))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(transparent_black())
+                .reachable()
+                .text_xs()
+                .cursor_pointer()
+                .bg(rgb(if active { theme::HOVER } else { theme::PANEL }))
+                .text_color(rgb(if active { theme::ACCENT } else { theme::MUTED }))
+                .when(!active, |d| d.hover(|s| s.bg(rgb(theme::HOVER))))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dispatch(Action::RateClip {
+                        clip: clip.clone(),
+                        // A second click takes it back.
+                        answer: if active { None } else { value },
+                    });
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        let row = || div().flex().flex_wrap().items_center().gap_1();
+        let yes = current.is_some_and(|(liked, _)| liked);
+        let no = current.is_some_and(|(liked, _)| !liked);
+        let main = row()
+            .child(caption("¿Te sirve?").mr_1())
+            .child(option(0, "Sí", yes, Some((true, None))))
+            .child(option(1, "No", no, Some((false, None))));
+        let reasons = no.then(|| {
+            row()
+                .child(caption("¿Por qué?").mr_1())
+                .children(CLIP_REASONS.iter().enumerate().map(|(r, label)| {
+                    let active = current == Some((false, Some(r)));
+                    option(2 + r, label, active, Some((false, Some(r))))
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(main)
+            .children(reasons)
+            .into_any_element()
+    }
+
+    /// What can be done with a finished clip, here and in "Mis clips".
+    pub(crate) fn clip_buttons(&self, i: usize, clip: &ClipResult, cx: &mut Context<Self>) -> Div {
+        let id = |name: &'static str| ElementId::NamedInteger(name.into(), i as u64);
+        let (watch, edit, reveal) = (clip.path.clone(), clip.path.clone(), clip.path.clone());
+        let (post, title) = (clip.path.clone(), clip.title.clone());
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(small_button(
+                id("play"),
+                "Ver",
+                cx.listener(move |this, _, _, cx| {
+                    this.dispatch(Action::OpenClip(watch.clone()));
+                    cx.notify();
+                }),
+            ))
+            .child(small_button(
+                id("edit"),
+                "Editar",
+                cx.listener(move |this, _, _, cx| {
+                    this.tab = Tab::Edit;
+                    this.dispatch(Action::EditClip(edit.clone()));
+                    cx.notify();
+                }),
+            ))
+            .child(small_button(
+                id("post"),
+                "Publicar",
+                cx.listener(move |this, _, _, cx| {
+                    this.tab = Tab::Social;
+                    this.social_page = 0;
+                    this.dispatch(Action::PublishClip {
+                        clip: post.clone(),
+                        title: title.clone(),
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(icon_button(
+                id("reveal"),
+                "folder",
+                "Abrir su carpeta",
+                cx.listener(move |this, _, _, cx| {
+                    this.dispatch(Action::RevealClip(reveal.clone()));
+                    cx.notify();
+                }),
+            ))
+    }
+
     fn results_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let best = self
+            .state
+            .studio
+            .results
+            .iter()
+            .filter_map(|c| c.score)
+            .max();
         div()
             .id("results")
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_1()
             .overflow_y_scroll()
-            .children(
-                self.state
-                    .studio
-                    .results
-                    .iter()
-                    .enumerate()
-                    .map(|(i, clip)| {
-                        let minutes = clip.secs / 60;
-                        let length = if minutes > 0 {
-                            format!("{minutes} min {:02} s", clip.secs % 60)
-                        } else {
-                            format!("{} s", clip.secs)
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(theme::RAISED))
-                            .child(
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(self.tiles(self.screen.main(SIDE)))
+                    .gap_3()
+                    .children(
+                        self.state
+                            .studio
+                            .results
+                            .iter()
+                            .enumerate()
+                            .map(|(i, clip)| {
+                                let length = clip.length();
+                                let watch = clip.path.clone();
+                                let open = clip.path.clone();
+                                let picture = thumb(self.state.studio.pictures.get(&clip.path))
+                                    .id(ElementId::NamedInteger("result-thumb".into(), i as u64))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(Action::OpenClip(open.clone()));
+                                        cx.notify();
+                                    }));
                                 div()
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .gap_3()
+                                    .flex_col()
+                                    .rounded_lg()
+                                    .bg(rgb(theme::PANEL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .child(picture)
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .size(px(30.))
-                                            .rounded_md()
-                                            .bg(rgb(theme::ACCENT_SOFT))
-                                            .text_color(rgb(theme::ACCENT_HOVER))
-                                            .flex()
-                                            .justify_center()
-                                            .items_center()
-                                            .text_xs()
-                                            .child("▶"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .p_3()
                                             .flex()
                                             .flex_col()
+                                            .gap_3()
                                             .child(
                                                 div()
-                                                    .text_sm()
-                                                    .truncate()
-                                                    .child(clip.title.clone()),
+                                                    .id(ElementId::NamedInteger(
+                                                        "watch".into(),
+                                                        i as u64,
+                                                    ))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.dispatch(Action::OpenClip(
+                                                            watch.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .w(px(44.))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .map(|d| match clip.score {
+                                                                Some(score) => d
+                                                                    .text_2xl()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(
+                                                                        if Some(score) == best {
+                                                                            theme::ACCENT
+                                                                        } else {
+                                                                            theme::TEXT
+                                                                        },
+                                                                    ))
+                                                                    .child(score.to_string()),
+                                                                None => d.child(
+                                                                    icon("play").text_color(rgb(
+                                                                        theme::MUTED,
+                                                                    )),
+                                                                ),
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .truncate()
+                                                                    .child(clip.title.clone()),
+                                                            )
+                                                            .child(
+                                                                caption(match clip.score {
+                                                                    Some(_) => format!(
+                                                                        "sobre 100 · {length} · {}",
+                                                                        clip.source
+                                                                    ),
+                                                                    None => format!(
+                                                                        "{length} · {}",
+                                                                        clip.source
+                                                                    ),
+                                                                })
+                                                                .truncate(),
+                                                            )
+                                                            .when(!clip.note.is_empty(), |d| {
+                                                                d.child(
+                                                                    caption(clip.note.clone())
+                                                                        .line_clamp(2)
+                                                                        .text_ellipsis(),
+                                                                )
+                                                            }),
+                                                    ),
                                             )
-                                            .child(
-                                                caption(format!("{} · {length}", clip.source))
-                                                    .truncate(),
-                                            )
-                                            .when(!clip.note.is_empty(), |d| {
-                                                d.child(caption(clip.note.clone()).line_clamp(2))
+                                            .child(self.clip_buttons(i, clip, cx))
+                                            .when(clip.source != "Todos los videos", |d| {
+                                                d.child(self.clip_answer(i, cx))
                                             }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(button(
-                                        ElementId::NamedInteger("play".into(), i as u64),
-                                        "Ver",
-                                        true,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.dispatch(Action::OpenClip(i));
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(button(
-                                        ElementId::NamedInteger("edit".into(), i as u64),
-                                        "Editar",
-                                        false,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.tab = Tab::Edit;
-                                            this.dispatch(Action::EditClip(i));
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(button(
-                                        ElementId::NamedInteger("post".into(), i as u64),
-                                        "Publicar",
-                                        false,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.tab = Tab::Social;
-                                            this.social_page = 0;
-                                            this.dispatch(Action::PublishClip(i));
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(button(
-                                        ElementId::NamedInteger("reveal".into(), i as u64),
-                                        "Carpeta",
-                                        false,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.dispatch(Action::RevealClip(i));
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                    }),
+                                    )
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -270,29 +452,130 @@ impl MainWindow {
         cx.notify();
     }
 
-    pub(crate) fn render_studio(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The formats, each with the user's own video in it once there is one.
+    fn layout_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        const SMALL: (f32, f32) = (84., 84.);
+        const LARGE: (f32, f32) = (360., 240.);
+        let s = &self.state.studio;
+        let (selected, idle) = (s.layout_index, !s.running);
+        // Without a video there is only the shape of each one.
+        let samples = &s.samples[..if s.samples.len() == LAYOUTS.len() {
+            LAYOUTS.len()
+        } else {
+            0
+        }];
+        let options = LAYOUTS.iter().enumerate().map(|(i, label)| {
+            let active = i == selected;
+            let picture = match samples.get(i) {
+                Some(sample) => {
+                    let (width, height) = sample.fit(SMALL);
+                    sample
+                        .picture
+                        .draw()
+                        .w(px(width))
+                        .h(px(height))
+                        .into_any_element()
+                }
+                None => shape(i, active).into_any_element(),
+            };
+            div()
+                .id(ElementId::NamedInteger("layout".into(), i as u64))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(if active {
+                    rgb(theme::ACCENT)
+                } else {
+                    rgb(theme::BORDER)
+                })
+                .text_sm()
+                .text_color(rgb(if active { theme::TEXT } else { theme::MUTED }))
+                .child(
+                    div()
+                        .h(px(if samples.is_empty() { 60. } else { SMALL.1 }))
+                        .flex()
+                        .items_center()
+                        .child(picture),
+                )
+                .child(*label)
+                .when(idle && !active, |d| {
+                    d.reachable()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(theme::RAISED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.option_change(cx, |st| st.layout_index = i)
+                        }))
+                })
+        });
+        let options = div().flex().gap_1().children(options);
+        let Some(chosen) = samples.get(selected) else {
+            return options.into_any_element();
+        };
+        let (width, height) = chosen.fit(LARGE);
+        let tall = samples[0].height > samples[0].width;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(options)
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .p_2()
+                    .rounded_lg()
+                    .bg(rgb(theme::BACKGROUND))
+                    .child(chosen.picture.draw().w(px(width)).h(px(height))),
+            )
+            .child(caption(match selected {
+                1 if tall => {
+                    "Tu video es vertical: en Horizontal queda pequeño, con barras negras a los lados"
+                }
+                2 if !tall => "Se recortan los lados y queda el centro del video",
+                3 => "Arriba la cámara y abajo el juego",
+                _ => "Así quedarán tus clips",
+            }))
+            .into_any_element()
+    }
+
+    pub(crate) fn render_studio(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let s = self.state.studio.clone_light();
         let idle = !s.running;
 
         let videos = step(
             1,
-            format!("Videos ({})", s.videos_len),
-            "La IA buscará los mejores momentos de cada uno.",
+            match s.videos_len {
+                0 => "Videos".to_string(),
+                n => format!("Videos ({n})"),
+            },
+            "La IA buscará los mejores momentos de cada uno",
         )
         .child(self.video_list(cx))
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(button(
-                    "add",
-                    "Agregar videos…",
-                    false,
-                    idle,
-                    cx.listener(|this, _, _, cx| this.pick_videos(cx)),
-                ))
-                .when(s.videos_len > 0, |d| {
-                    d.child(button(
+        // Without videos, the area to drop them also picks them.
+        .when(s.videos_len > 0, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button_with_key(
+                        "add",
+                        "Agregar videos…",
+                        Some(OPEN_KEY),
+                        false,
+                        idle,
+                        cx.listener(|this, _, _, cx| this.pick_videos(cx)),
+                    ))
+                    .child(button(
                         "clear",
                         "Quitar todos",
                         false,
@@ -301,25 +584,18 @@ impl MainWindow {
                             this.dispatch(Action::ClearVideos);
                             cx.notify();
                         }),
-                    ))
-                }),
-        );
+                    )),
+            )
+        });
 
         let view = cx.entity();
-        let format = step(2, "Formato", "Cómo quieres los clips.")
-            .child(caption("Forma del video"))
-            .child(segmented("layout", &LAYOUTS, s.layout_index, idle, {
-                let view = view.clone();
-                move |i, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.option_change(cx, |st| st.layout_index = i)
-                    })
-                }
-            }))
+        let format = step(2, "Formato", "Cómo quieres los clips")
+            .child(field("Forma del video", self.layout_choice(cx)))
             .when(s.layout_index == 3, |d| {
                 let view = view.clone();
-                d.child(caption("¿Dónde está la cámara en tu video?"))
-                    .child(segmented(
+                d.child(field(
+                    "¿Dónde está la cámara en tu video?",
+                    segmented(
                         "camera",
                         &CAMERA_POSITIONS,
                         s.camera_index,
@@ -329,21 +605,9 @@ impl MainWindow {
                                 this.option_change(cx, |st| st.camera_index = i)
                             })
                         },
-                    ))
+                    ),
+                ))
             })
-            .child(caption("Duración máxima de cada clip"))
-            .child(segmented("duration", &DURATIONS, s.duration_index, idle, {
-                let view = view.clone();
-                move |i, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.option_change(cx, |st| st.duration_index = i)
-                    })
-                }
-            }))
-            .child(caption(
-                "Nicho o tema (opcional): ayuda a la IA a elegir mejor",
-            ))
-            .child(self.niche_input.clone())
             .child(checkbox(
                 "subtitles",
                 "Poner subtítulos con lo que se dice",
@@ -354,6 +618,72 @@ impl MainWindow {
                     move |value, _, cx| {
                         view.update(cx, |this, cx| {
                             this.option_change(cx, |st| st.subtitles = value)
+                        })
+                    }
+                },
+            ))
+            .when(s.subtitles, |d| {
+                d.child(self.look_controls(LookOf::Clips, idle, cx))
+            })
+            .child(field(
+                "Calidad de los clips",
+                segmented("quality", &QUALITIES, s.quality_index, idle, {
+                    let view = view.clone();
+                    move |i, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.option_change(cx, |st| st.quality_index = i)
+                        })
+                    }
+                }),
+            ))
+            .child(caption(QUALITY_HINT))
+            .child(field(
+                "Duración máxima de cada clip",
+                segmented("duration", &DURATIONS, s.duration_index, idle, {
+                    let view = view.clone();
+                    move |i, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.option_change(cx, |st| st.duration_index = i)
+                        })
+                    }
+                }),
+            ))
+            .child(field(
+                "Cuántos clips de cada video («Los mejores» descarta el relleno)",
+                segmented("count", &CLIP_COUNTS, s.count_index, idle, {
+                    let view = view.clone();
+                    move |i, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.option_change(cx, |st| st.count_index = i)
+                        })
+                    }
+                }),
+            ))
+            .child(field(
+                "Pista de audio con tu voz, si en OBS grabas el micrófono aparte",
+                segmented("microphone", &MICROPHONES, s.microphone, idle, {
+                    let view = view.clone();
+                    move |i, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.option_change(cx, |st| st.microphone = i)
+                        })
+                    }
+                }),
+            ))
+            .child(field(
+                "Nicho o tema (opcional): ayuda a la IA a elegir mejor",
+                self.niche_input.clone(),
+            ))
+            .child(checkbox(
+                "ask-first",
+                "Dejarme elegir los momentos antes de cortar",
+                s.ask_first,
+                idle,
+                {
+                    let view = view.clone();
+                    move |value, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.option_change(cx, |st| st.ask_first = value)
                         })
                     }
                 },
@@ -373,6 +703,7 @@ impl MainWindow {
         let output = step(3, "Guardar en", s.output_label.clone()).child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .child(button(
                     "output",
@@ -381,50 +712,58 @@ impl MainWindow {
                     idle,
                     cx.listener(|this, _, _, cx| this.pick_output(cx)),
                 ))
-                .child(button(
-                    "output-default",
-                    "Usar la de siempre",
-                    false,
-                    idle,
-                    cx.listener(|this, _, _, cx| {
-                        this.dispatch(Action::SetOutput(None));
-                        cx.notify();
-                    }),
-                )),
+                .when(s.custom_output, |d| {
+                    d.child(button(
+                        "output-default",
+                        "Usar la de siempre",
+                        false,
+                        idle,
+                        cx.listener(|this, _, _, cx| {
+                            this.dispatch(Action::SetOutput(None));
+                            cx.notify();
+                        }),
+                    ))
+                }),
         );
 
-        let can_start = s.ready && idle && s.videos_len > 0;
+        let can_start = self.can_generate();
         let start_hint = if !s.ready {
-            "Revisando tu equipo…"
+            "Revisando tu equipo…".to_string()
         } else if s.videos_len == 0 {
-            "Agrega al menos un video para empezar."
+            "Agrega al menos un video para empezar".into()
         } else if s.running {
-            "Puedes seguir usando la app mientras trabaja."
+            "Puedes seguir usando la app mientras trabaja".into()
         } else {
-            "Tarda unos minutos según la duración de tus videos."
+            "Tarda unos minutos según la duración de tus videos".into()
         };
         let actions = div()
             .flex()
             .flex_col()
             .gap_2()
+            .pt_4()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .child(div().flex_1().flex().child(div().flex_1().child(button(
-                        "start",
-                        if s.running {
-                            "Generando clips…"
-                        } else {
-                            "Generar clips"
-                        },
-                        true,
-                        can_start,
-                        cx.listener(|this, _, _, cx| {
-                            this.dispatch(Action::Start);
-                            cx.notify();
-                        }),
-                    ))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .child(div().flex_1().child(button_with_key(
+                                "start",
+                                if s.running {
+                                    "Generando clips…"
+                                } else {
+                                    "Generar clips"
+                                },
+                                Some(GENERATE_KEY),
+                                true,
+                                can_start,
+                                cx.listener(|this, _, _, cx| this.generate(cx)),
+                            ))),
+                    )
                     .when(s.running, |d| {
                         d.child(danger_button(
                             "cancel",
@@ -441,51 +780,66 @@ impl MainWindow {
 
         let left = div()
             .id("left")
-            .w(px(400.))
-            .flex_shrink_0()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_5()
             .overflow_y_scroll()
-            .child(videos)
-            .child(format)
-            .child(output)
+            .children(divided([videos, format, output]));
+        // The main button stays in sight however long the options are.
+        let left = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(left)
             .child(actions);
 
-        let log_len = self.state.studio.log.len();
-        let log = uniform_list(
-            "log",
-            log_len,
-            cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
-                range
-                    .map(|i| {
-                        let line = this.state.studio.log.get(i).cloned().unwrap_or_default();
-                        let strong = line.starts_with("===");
-                        let error = line.starts_with("ERROR");
-                        div()
-                            .w_full()
-                            .py_0p5()
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_color(rgb(theme::MUTED))
-                            .when(strong, |d| {
-                                d.pt_2()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::ACCENT_HOVER))
-                            })
-                            .when(error, |d| d.text_color(rgb(theme::ERROR)))
-                            .child(line)
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.log_scroll)
-        .flex_1();
-
         let percent = (s.progress * 100.0).round() as u32;
-        let progress = card()
+        // What is missing is installed from here, without looking for the page.
+        let setup = &self.state.setup;
+        let names: Vec<_> = setup
+            .tools
+            .iter()
+            .filter(|t| !t.ok)
+            .map(|t| t.name.clone())
+            .collect();
+        let install = (!s.running && !names.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .map(|d| match self.setup_download() {
+                    Some(download) => d.child(download_row(download)),
+                    None => d.child(caption(names.join(", "))),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button(
+                            "studio-install",
+                            if setup.busy {
+                                "Instalando…"
+                            } else {
+                                "Instalar lo que falta"
+                            },
+                            !can_start,
+                            !setup.busy,
+                            cx.listener(|this, _, _, cx| {
+                                this.dispatch(Action::InstallAll);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(quiet_button(
+                            "studio-setup",
+                            "Ver detalles",
+                            cx.listener(|this, _, _, cx| this.go_to(Tab::Setup, cx)),
+                        )),
+                )
+        });
+        let progress = block()
             .child(
                 div()
                     .flex()
@@ -498,7 +852,12 @@ impl MainWindow {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .truncate()
-                            .child(if s.status.is_empty() {
+                            .child(if install.is_some() && percent == 0 {
+                                match names.len() {
+                                    1 => "Falta 1 cosa para sacar clips".to_string(),
+                                    n => format!("Faltan {n} cosas para sacar clips"),
+                                }
+                            } else if s.status.is_empty() {
                                 "Listo para empezar".to_string()
                             } else {
                                 s.status.clone()
@@ -513,10 +872,13 @@ impl MainWindow {
                         )
                     }),
             )
-            .child(progress_bar(s.progress))
+            .when(s.running || percent > 0, |d| {
+                d.child(progress_bar(s.progress))
+            })
             .when(s.running && !s.eta.is_empty(), |d| {
                 d.child(caption(s.eta.clone()))
             })
+            .children(install)
             .when(s.has_output, |d| {
                 d.child(div().flex().child(button(
                     "open",
@@ -530,70 +892,94 @@ impl MainWindow {
                 )))
             });
 
+        let reviewing = !self.state.studio.review.items.is_empty();
         let results_len = self.state.studio.results.len();
-        let show_results = results_len > 0 && !self.show_log;
-        let header = if results_len > 0 {
-            let view = cx.entity();
-            let labels = [format!("Clips ({results_len})"), "Actividad".to_string()];
-            div()
-                .flex()
-                .gap_1()
-                .children(labels.into_iter().enumerate().map(move |(i, label)| {
-                    let active = (i == 1) != show_results;
-                    let view = view.clone();
-                    div()
-                        .id(ElementId::NamedInteger("panel".into(), i as u64))
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(active, |d| {
-                            d.bg(rgb(theme::RAISED)).font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(!active, |d| {
-                            d.text_color(rgb(theme::MUTED))
-                                .hover(|d| d.text_color(rgb(theme::TEXT)))
-                        })
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.show_log = i == 1;
-                                cx.notify();
-                            })
-                        })
-                        .child(label)
-                }))
-                .into_any_element()
-        } else {
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Actividad")
-                .into_any_element()
+        let mut tabs = vec![
+            (WorkTab::Steps, "Progreso".to_string()),
+            (WorkTab::Log, "Registro".to_string()),
+        ];
+        if results_len > 0 {
+            tabs.insert(0, (WorkTab::Clips, format!("Clips ({results_len})")));
+        }
+        let shown = match self.work_tab {
+            WorkTab::Clips if results_len == 0 => WorkTab::Steps,
+            tab => tab,
         };
-        let activity = card()
+        let header = div()
+            .flex()
+            .gap_1()
+            .children(tabs.into_iter().map(|(tab, label)| {
+                let active = tab == shown;
+                div()
+                    .id(ElementId::NamedInteger("panel".into(), tab as u64))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(rgb(theme::HOVER)))
+                    .when(!active, |d| {
+                        d.text_color(rgb(theme::MUTED))
+                            .hover(|d| d.text_color(rgb(theme::TEXT)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.work_tab = tab;
+                        this.log_scroll.scroll_to_bottom();
+                        cx.notify();
+                    }))
+                    .child(label)
+            }));
+        let started = !self.state.studio.work.is_empty() || results_len > 0;
+        let activity = block()
+            .pt_5()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
             .flex_1()
             .min_h_0()
-            .child(header)
-            .child(if show_results {
-                self.results_list(cx)
-            } else if log_len == 0 {
-                caption("Aquí verás paso a paso lo que hace Nexora: transcribir, buscar momentos con IA y cortar los clips.")
-                    .into_any_element()
-            } else {
-                div().flex_1().min_h_0().flex().flex_col().child(log).into_any_element()
+            .gap_4()
+            .when(started, |d| d.child(header))
+            .child(match shown {
+                _ if !started => div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap_5()
+                    .overflow_hidden()
+                    .child(moments())
+                    .child(
+                        empty(
+                            "Aquí aparecerán tus clips",
+                            "Nexora escucha el video, marca los mejores momentos y corta cada uno",
+                        )
+                        .flex_none(),
+                    )
+                    .into_any_element(),
+                WorkTab::Clips => self.results_list(cx),
+                WorkTab::Steps => self.work_steps(),
+                WorkTab::Log => self.work_log(cx),
             });
 
         let right = div()
-            .flex_1()
-            .min_w_0()
+            .size_full()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_5()
             .child(progress)
-            .child(activity);
+            .child(if reviewing {
+                self.review_panel(window, cx)
+            } else {
+                activity.into_any_element()
+            });
 
-        div().size_full().flex().gap_4().child(left).child(right)
+        self.panes(
+            ["Preparar", "Progreso y clips"],
+            [left.into_any_element(), right.into_any_element()],
+            Side::First,
+            SIDE,
+            cx,
+        )
     }
 }
 
@@ -603,10 +989,15 @@ pub(crate) struct StudioView {
     videos_len: usize,
     layout_index: usize,
     camera_index: usize,
+    quality_index: usize,
     duration_index: usize,
+    count_index: usize,
+    microphone: usize,
     montage: bool,
     subtitles: bool,
+    ask_first: bool,
     output_label: String,
+    custom_output: bool,
     ready: bool,
     running: bool,
     progress: f32,
@@ -621,14 +1012,19 @@ impl crate::state::StudioState {
             videos_len: self.videos.len(),
             layout_index: self.layout_index,
             camera_index: self.camera_index,
+            quality_index: self.quality_index,
             duration_index: self.duration_index,
+            count_index: self.count_index,
+            microphone: self.microphone,
             montage: self.montage,
             subtitles: self.subtitles,
+            ask_first: self.ask_first,
             output_label: self
                 .output_dir
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "Junto al primer video (carpeta nexora_clips)".into()),
+            custom_output: self.output_dir.is_some(),
             ready: self.ready,
             running: self.running,
             progress: self.progress,

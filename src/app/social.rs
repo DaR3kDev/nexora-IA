@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use anyhow::{Context, Result, ensure};
-use nexora_ui::{Action, Bindings, NetworkItem, PostResult, PostState, Ui};
+use nexora_ui::{Action, Bindings, NetworkItem, Place, PostResult, PostState, Toast, Ui};
 
 use crate::ai::providers::{self, ProviderKind};
 use crate::ai::{assistant, skills as guides};
 use crate::app::session::{Shared, UiMutexExt};
 use crate::app::skills;
 use crate::app::studio::is_video;
+use crate::app::{history, notice};
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, home, notify, secrets};
 use crate::social::account::{self, Keys};
@@ -60,10 +61,15 @@ fn refresh(ui: &Ui) {
 }
 
 /// Runs something slow away from the window and shows how it ended.
-fn work(ui: &Ui, status: String, job: impl FnOnce(&Ui) -> Result<String> + Send + 'static) {
+/// `trouble` is the title of the notice if it fails.
+fn work(
+    ui: &Ui,
+    status: String,
+    trouble: &'static str,
+    job: impl FnOnce(&Ui) -> Result<Toast> + Send + 'static,
+) {
     ui.update(move |st| {
         st.social.busy = true;
-        st.social.failed = false;
         st.social.status = status;
     });
     let ui = ui.clone();
@@ -73,21 +79,28 @@ fn work(ui: &Ui, status: String, job: impl FnOnce(&Ui) -> Result<String> + Send 
             let social = &mut st.social;
             social.busy = false;
             social.linking = false;
-            social.failed = false;
-            social.status = match result {
-                Ok(text) => text,
-                Err(e) if is_cancelled(&e) => "Cancelado.".into(),
+            social.status.clear();
+            st.toast(match result {
+                Ok(toast) => toast,
+                Err(e) if is_cancelled(&e) => Toast::info("Cancelado"),
                 Err(e) => {
                     diagnostics::write(&format!("redes: {e:#}"));
-                    social.failed = true;
-                    format!("{e:#}")
+                    notice::failed(trouble, &e)
                 }
-            };
+            });
         });
     });
 }
 
+/// The video that is going to be published, tall or wide.
+const PICTURE: (u32, u32) = (720, 960);
+
 fn load(path: PathBuf, title: String, ui: &Ui) {
+    history::show_picture(path.clone(), PICTURE, ui, |st, path, picture| {
+        if st.social.video.as_ref() == Some(&path) {
+            st.social.picture = Some(picture);
+        }
+    });
     ui.update(move |st| {
         let social = &mut st.social;
         if social.publishing {
@@ -97,6 +110,7 @@ fn load(path: PathBuf, title: String, ui: &Ui) {
         social.text.clear();
         social.form += 1;
         social.video = Some(path);
+        social.picture = None;
         social.results.clear();
         social.status.clear();
     });
@@ -118,25 +132,6 @@ fn readable(path: &Path) -> String {
         .to_string()
 }
 
-/// What is said in a clip made here, also after editing it.
-fn transcript(video: &Path) -> String {
-    let dir = home::edits_dir();
-    let original = stem(video)
-        .strip_suffix("_editado")
-        .map(|name| video.with_file_name(format!("{name}.mp4")));
-    recipe::load(&dir, video)
-        .or_else(|| recipe::load(&dir, &original?))
-        .map(|r| {
-            r.segments
-                .iter()
-                .filter(|s| s.end > r.start && s.start < r.end)
-                .map(|s| s.text.trim())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default()
-}
-
 fn write(session: &Shared, video: PathBuf, title: String, ui: &Ui) {
     let (ai, guide, running) = {
         let s = session.guard();
@@ -148,29 +143,39 @@ fn write(session: &Shared, video: PathBuf, title: String, ui: &Ui) {
         )
     };
     let session = session.clone();
-    work(ui, "La IA está escribiendo el texto…".into(), move |ui| {
-        let local = ai.kind == ProviderKind::Ollama;
-        ensure!(
-            !(local && running),
-            "La IA local está ocupada creando clips. Espera a que termine"
-        );
-        let prompt = caption::prompt(&title, &transcript(&video), guide.as_deref());
-        let answer = providers::complete(&ai, &prompt);
-        if local {
-            assistant::release_local_model(&session);
-        }
-        let (title, text) = caption::parse(
-            &answer.context("La IA no respondió. Revisa la página «IA» con «Probar conexión»")?,
-        )?;
-        ui.update(move |st| {
-            if !title.is_empty() {
-                st.social.title = title;
+    work(
+        ui,
+        "La IA está escribiendo el texto…".into(),
+        "No se pudo escribir el texto",
+        move |ui| {
+            let local = ai.kind == ProviderKind::Ollama;
+            ensure!(
+                !(local && running),
+                "La IA local está ocupada creando clips. Espera a que termine"
+            );
+            let prompt = caption::prompt(
+                &title,
+                &recipe::spoken(&home::edits_dir(), &video),
+                guide.as_deref(),
+            );
+            let answer = providers::complete(&ai, &prompt, crate::ai::usage::Area::Texts);
+            if local {
+                assistant::release_local_model(&session);
             }
-            st.social.text = text;
-            st.social.form += 1;
-        });
-        Ok("Texto listo. Revísalo antes de publicar.".into())
-    });
+            let (title, text) = caption::parse(
+                &answer
+                    .context("La IA no respondió. Revisa la página «IA» con «Probar conexión»")?,
+            )?;
+            ui.update(move |st| {
+                if !title.is_empty() {
+                    st.social.title = title;
+                }
+                st.social.text = text;
+                st.social.form += 1;
+            });
+            Ok(Toast::done("Texto listo").text("Revísalo antes de publicar"))
+        },
+    );
 }
 
 fn publish(post: Post, chosen: Vec<usize>, cancel: Arc<AtomicBool>, ui: &Ui) {
@@ -246,8 +251,27 @@ fn publish(post: Post, chosen: Vec<usize>, cancel: Arc<AtomicBool>, ui: &Ui) {
             });
         }
         let total = chosen.len();
-        ui.update(|st| st.social.publishing = false);
-        if !cancel.load(Ordering::Relaxed) {
+        let stopped = cancel.load(Ordering::Relaxed);
+        ui.update(move |st| {
+            st.social.publishing = false;
+            let networks = |n: usize| {
+                if n == 1 {
+                    "1 red".into()
+                } else {
+                    format!("{n} redes")
+                }
+            };
+            st.toast(if stopped {
+                Toast::info("Publicación cancelada")
+            } else if good == total {
+                Toast::done(format!("Publicado en {}", networks(good))).go("Ver", Place::Social)
+            } else {
+                Toast::failed(format!("Publicado en {good} de {}", networks(total)))
+                    .text("En Redes está el motivo de cada una")
+                    .go("Ver motivo", Place::Social)
+            });
+        });
+        if !stopped {
             notify::send(
                 "Publicación terminada",
                 &format!("Tu video se envió a {good} de {total} redes."),
@@ -293,12 +317,12 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                 } else {
                     "Comprobando el token…".into()
                 };
-                work(ui, status, move |ui| {
+                work(ui, status, "No se pudo vincular la cuenta", move |ui| {
                     let result = account::link(network, keys, &token, &cancel, &|url| {
                         open::that_detached(url).context("No se pudo abrir el navegador")
                     });
                     refresh(ui);
-                    Ok(format!("Cuenta vinculada: {}", result?.name))
+                    Ok(Toast::done("Cuenta vinculada").text(result?.name))
                 });
             }
             Action::CancelSocial => cancel.store(true, Ordering::Relaxed),
@@ -307,24 +331,27 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                     return true;
                 };
                 let (network, name) = (info.network, info.name);
-                work(ui, format!("Desvinculando {name}…"), move |ui| {
-                    account::unlink(network)?;
-                    refresh(ui);
-                    Ok(format!("{name} ya no está vinculada."))
-                });
+                work(
+                    ui,
+                    format!("Desvinculando {name}…"),
+                    "No se pudo desvincular",
+                    move |ui| {
+                        account::unlink(network)?;
+                        refresh(ui);
+                        Ok(Toast::done(format!("{name} ya no está vinculada")))
+                    },
+                );
             }
-            Action::PublishClip(index) => {
-                if let Some(clip) = state.studio.results.get(*index) {
-                    load(clip.path.clone(), clip.title.clone(), ui);
-                }
-            }
+            Action::PublishClip { clip, title } => load(clip.clone(), title.clone(), ui),
             Action::PublishVideo(path) => {
                 if is_video(path) {
                     load(path.clone(), readable(path), ui);
                 } else {
                     ui.update(|st| {
-                        st.social.failed = true;
-                        st.social.status = "Ese archivo no es un video.".into();
+                        st.toast(
+                            Toast::failed("Ese archivo no es un video")
+                                .text("Usa un mp4, mov, mkv o webm"),
+                        )
                     });
                 }
             }

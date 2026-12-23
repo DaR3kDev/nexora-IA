@@ -30,6 +30,7 @@ une en un montaje.
 - **Lee todo lo que se dice.** El texto de cada bloque se reparte en tantas preguntas como
   hagan falta para el contexto del modelo; los clips del bloque se reparten entre ellas. Los
   modelos en la nube, con más contexto, leen el bloque de una vez.
+- Cada pregunta lleva además lo que se dijo justo antes del tramo.
 - **Corta en frases completas.** El inicio y el fin que propone la IA se mueven (hasta 8 s) al
   límite de frase o pausa más cercano, sin pasar de la duración máxima.
 - **No transcribe dos veces.** Cada bloque transcrito se guarda en `<datos>/transcripts`, solo
@@ -41,14 +42,25 @@ une en un montaje.
 
 | Gama | Ejemplo | Whisper | IA (Ollama) | Bloque |
 |---|---|---|---|---|
-| Baja | 4-8 GB RAM, gráficos integrados | `base-q5_1` / `small-q5_1` (CPU) | `qwen2.5:1.5b` / `qwen2.5:3b` | 5 min |
+| De entrada | 4-6 GB RAM, sin tarjeta gráfica | `base-q5_1` (CPU) | `qwen2.5:1.5b` | 5 min |
+| Baja | 8 GB RAM, gráficos integrados | `small-q5_1` (CPU) | `qwen2.5:3b` | 5 min |
 | Media | Ryzen 5 3400G + 16 GB, GTX 1650 | `small-q5_1` / `medium-q5_0` | `qwen2.5:3b` / `qwen3.5:4b` | 10 min |
-| Alta | RTX 4060 8 GB, RX 6700 XT, Arc A750, Mac 16 GB | `large-v3-turbo-q5_0` si Whisper usa la GPU; si no, `medium-q5_0` | `qwen2.5:7b` (NVIDIA, AMD o Mac con 8 GB+) / `qwen3.5:4b` | 10 min |
-| Entusiasta | GPU de 12 GB o más, Mac 32 GB+ | igual que Alta | igual que Alta | 10 min |
+| Alta | RTX 4060 8 GB, RX 6700 XT, Arc A750, Mac 16 GB | `large-v3-turbo-q5_0` si Whisper usa la GPU; si no, `medium-q5_0` | `qwen2.5:7b` (tarjeta de 8 GB+ o Mac) / `qwen3.5:4b` | 10 min |
+| Ultra | GPU de 12 GB o más, Mac 32 GB+ | igual que Alta | `qwen2.5:14b` con 16 GB de VRAM o Mac de 32 GB; si no, `qwen2.5:7b` | 10 min |
 
-Ollama usa la tarjeta por su cuenta (CUDA, ROCm o Metal), pero whisper.cpp solo usa la GPU con
-la versión CUDA en Windows (NVIDIA) y con Metal en Mac. En AMD, Intel y Linux transcribe con la
-CPU, así que se elige un modelo de voz más ligero para que no vaya lento. Si compilaste
+Antes de cada trabajo se mira la RAM libre. Si la IA o la voz usan la RAM (sin tarjeta gráfica) y
+no caben, se usa un modelo más ligero de los que ya tienes; si no hay otro, el registro avisa de
+cuánta memoria falta. Si falta el modelo recomendado se usa el mejor de los instalados. Un modelo
+elegido a mano nunca se cambia. Al cortar, las tarjetas NVIDIA también leen el video (40 % menos de procesador), y en Windows
+Whisper y FFmpeg ceden el procesador a lo que estés haciendo.
+
+Ollama usa la tarjeta por su cuenta (CUDA, ROCm o Metal), pero las versiones de
+whisper.cpp solo usan CUDA en Windows (NVIDIA) y Metal en Mac. Con AMD, Intel y gráficos
+integrados en Windows, Nexora une whisper.cpp con el motor Vulkan que trae Ollama, sin descargar
+nada (carpeta `bin/vulkan`). La primera vez transcribe 28 segundos con la gráfica y con el
+procesador, y solo usa la gráfica si es más rápida y entiende lo mismo. En Linux, o si la prueba
+sale mal, transcribe la CPU con un modelo más ligero. Ollama no usa los gráficos integrados por
+su cuenta. `NEXORA_VULKAN=1` prueba Vulkan también con NVIDIA. Si compilaste
 whisper.cpp con Vulkan, ROCm o CUDA, define `NEXORA_WHISPER_GPU=1` para usar los modelos de GPU.
 
 El codificador de video se elige probando de verdad el driver (NVENC → AMF/QSV/VAAPI/
@@ -117,9 +129,22 @@ La pestaña **IA** permite elegir la IA del asistente y del buscador de momentos
 | IA | Qué necesita |
 |---|---|
 | Llama local (Ollama) — por defecto | nada: instalar Ollama; gratis y privado |
-| llama.cpp / LM Studio | dirección del servidor local (`llama-server`, puerto 8080; LM Studio, 1234) |
+| llama.cpp / LM Studio | tener abierto `llama-server` (puerto 8080) o LM Studio (1234); se detecta solo |
 | Ollama Cloud, OpenAI, Anthropic (Claude), Google Gemini, Groq, OpenRouter, DeepSeek, Mistral | pegar el token y pulsar Guardar |
 | Otro compatible con OpenAI | dirección, modelo y token opcional |
+
+El modelo se elige en una lista desplegable con todos los que ofrece cada IA, marcados como
+«Gratis» o «De pago», con el precio aproximado de analizar un directo de 2 horas y el más
+barato señalado. Los precios salen de la lista pública de models.dev, una vez al día.
+
+En «Llama local (Ollama)» aparece además el catálogo completo de modelos locales de
+ollama.com: al pulsar uno se ven todas sus versiones, lo que pesan y si caben en el equipo, y
+se descargan con un botón. El catálogo se guarda un día en la carpeta de datos.
+
+En **IA → Uso** se ven los tokens de cada día, por modelo y por tarea, y el gasto estimado del
+mes frente a un límite opcional que pone el usuario (solo avisa, no corta la IA). Las cifras son
+las que informa cada IA en sus respuestas; se guardan por día en `uso.json`, en la carpeta de
+datos, sin el texto de las consultas. No es la cuota del plan: los servicios no la dan con un token.
 
 Los tokens se guardan en el almacén seguro del sistema (Administrador de credenciales de
 Windows, Llavero de macOS, Secret Service en Linux) con el crate `keyring`; nunca en
@@ -128,6 +153,11 @@ Windows, Llavero de macOS, Secret Service en Linux) con el crate `keyring`; nunc
 `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY` o `MISTRAL_API_KEY`. «Probar conexión» envía un
 mensaje corto para comprobar token y modelo. Con IAs en la nube, la transcripción y los
 mensajes del chat se envían a ese servicio; con Ollama o llama.cpp todo queda en el equipo.
+
+Ollama abre los modelos con 4096 tokens cuando se usan desde un chat y descarta sin avisar lo que no
+cabe. Para dar más sitio al asistente (de 6 a 16 mil, según el equipo) Nexora crea una variante
+`nexora-<modelo>`, que comparte los archivos del original y no ocupa más disco. Se ve con
+`ollama list`; si se borra, se vuelve a crear.
 
 Para que el asistente use herramientas con Ollama conviene un modelo con soporte de
 herramientas (qwen2.5, qwen3, llama3.1/3.2, mistral).
@@ -139,9 +169,44 @@ botón y deja elegir entre IA local o en la nube (se puede saltar; `NEXORA_ONBOA
 muestra otra vez). Después:
 
 - Arrastra videos o una carpeta a cualquier parte de la ventana (o pulsa «Agregar videos»).
+- «Forma del video» enseña tu primer video en cada formato, hecho con los mismos filtros que
+  los clips, para elegir viéndolo.
+- Los subtítulos siguen la voz palabra por palabra. En «Crear clips» y «Editar video» se elige un
+  diseño (Viral, Caja, Impacto, Karaoke, Neón, Cine, Clásico) o se cambia la tipografía, los
+  colores, el borde y el movimiento. «Usar la mía…» acepta archivos `.ttf`, `.otf` y `.ttc`. En la
+  consola: `--subtitle-style viral`. El tiempo de cada palabra lo da Whisper (`-dtw`); los clips
+  hechos con versiones anteriores lo reparten por letras.
+- Los avisos salen arriba a la derecha, en cualquier página. Lo que salió bien se va solo;
+  los fallos y lo que falta se quedan hasta que los cierres (`Esc`) y traen el botón que
+  los resuelve o el detalle para copiarlo.
+- Cada descarga dice cuánto lleva, la velocidad y el tiempo que queda, y se puede cancelar (menos la
+  de una actualización). Al pie de la barra lateral se sigue desde cualquier página; un clic lleva a ella.
 - Mientras trabaja se ve el tiempo restante estimado; al terminar llega un aviso del sistema,
   aunque tengas otra ventana delante.
-- Los clips aparecen en «Crear clips», con su título, el video de origen y la
+- Los diálogos del juego no se confunden con lo que dices tú: si el juego habla en otro idioma,
+  Nexora lo detecta cada 5 segundos y no usa esas frases para elegir. Un momento donde casi todo lo
+  dice el juego se descarta. Necesita transcribir con la gráfica; si el juego habla en tu mismo
+  idioma, no puede distinguirlo.
+- Mejor aún: graba tu micrófono en una pista aparte y Nexora solo escuchará esa, aunque el juego
+  hable español. En OBS: «Ajustes → Salida → Grabación», marca las pistas 1 y 2; y en «Propiedades
+  avanzadas de audio», tu micrófono en las pistas 1 y 2 y todo lo demás solo en la 1. Los clips
+  suenan con la pista 1. Nexora la encuentra sola; si se equivoca, elígela en «Crear clips».
+- Whisper solo escucha donde alguien habla (detector Silero, menos de 1 MB, se descarga la primera
+  vez): no inventa frases en los silencios y separa mejor cada una. Sin internet, transcribe igual
+  que antes.
+- La IA aprende de los momentos que quitas o recuperas antes de cortar, además de tus respuestas a
+  «¿Te sirve?». «Olvidar», en Skills, lo borra.
+- La IA puntúa cada momento de 0 a 100 (gancho, emoción y si se entiende solo; el volumen del
+  audio también cuenta). «Cuántos clips de cada video» decide si se quedan los mejores, un
+  número fijo o todos.
+- «Mis clips» guarda dónde está cada clip de todos los trabajos (hasta 1000), con buscador por
+  título, video o lo que se dice, para verlo, editarlo o publicarlo. La primera vez busca también
+  los de antes. «Quitar» solo lo saca de la lista: el video no se borra.
+- Antes de cortar, «Crear clips» enseña los momentos encontrados, también los descartados: se ven
+  como quedarán, se quitan o recuperan, se mueve su inicio y su fin (hasta 60 s) y se corrige el
+  título. Con «Dejarme elegir los momentos antes de cortar» apagado, corta sin preguntar. Los
+  directos vigilados de Kick y la consola nunca preguntan.
+- Los clips aparecen en «Crear clips», de mejor a peor nota, con su título, el video de origen y la
   duración, y botones para verlos, editarlos o abrir su carpeta (el montaje, si lo hay, sale primero).
 
 ```powershell
@@ -152,13 +217,19 @@ cargo run --release -- --process a.mp4 b.mp4 --layout vertical --max-clip 60 --m
 ```
 
 Opciones de `--process`: `-o/--output`, `--layout original|horizontal|vertical|split`,
-`--camera 1-4`, `--max-clip`, `--montage`, `--subtitles`, `--skills`, `--niche`, `--language`, `--ollama-model`,
+`--camera 1-4`, `--quality auto|1080p|2k|4k`, `--max-clip`, `--clips mejores|todos|N`, `--montage`, `--subtitles`, `--skills`, `--niche`, `--language`, `--ollama-model`,
 `--whisper-model`, `--software-encoder`, `--keep-temp`. Opción general: `--home CARPETA`.
 
 Datos (ajustes, modelos, registros): `%LOCALAPPDATA%\NexoraIA`,
 `~/Library/Application Support/NexoraIA` o `~/.local/share/nexora-ia`. Con un archivo
 `.portable` junto al ejecutable se usa `./data`. Cada carpeta de salida incluye
-`resumen_ia.json` (segmentos y momentos).
+`resumen_ia.json` (segmentos y momentos). Un trabajo nuevo nunca reemplaza archivos de otro:
+si el nombre ya existe se añade `_2`, `_3`…
+
+Las transcripciones y las respuestas de la IA se guardan en `transcripts/` y `answers/` de esa
+carpeta: repetir un video con otro formato no lo vuelve a transcribir ni a analizar. Si
+`settings.json` se daña, se recupera lo que se pueda leer y queda una copia en
+`settings.roto.json`.
 
 ## Subtítulos y editor de video
 
@@ -172,6 +243,10 @@ música y un logo. «Guardar video» crea `…_editado.mp4` junto al clip, sin t
 
 - Cada clip guarda en `<datos>/edits` cómo se hizo, así que se edita desde el video original.
   Los clips anteriores a esta función se abren tal cual, sin sus textos.
+- «Calidad» (también en «Crear clips») elige el tamaño del video final, hasta 4K. «Automática»
+  usa el menor que conserva todo el detalle del original; uno mayor pesa más y no añade detalle.
+  Instagram puede rechazar un vertical en 4K: para Reels, 1080p.
+- La vista previa se genera al tamaño exacto que ocupa en la pantalla, sin ampliarla.
 - gpui no trae reproductor: FFmpeg envía los fotogramas y el sonido (crate `rodio`). La vista
   previa y el archivo final usan los mismos filtros. En Linux, compilar necesita `libasound2-dev`.
 
@@ -183,6 +258,8 @@ los clips. En **Skills** se activan, se editan y se crean; viene incluida
 skill activa, cada clip indica en la lista y en `resumen_ia.json` qué patrón se aplicó y qué
 conviene revisar.
 
+- Cada skill se abre en **Vista normal**, lista para leer. **Markdown** muestra el texto tal como
+  se guarda, para editarlo; lo que cambies se ve en la vista normal antes de guardar.
 - Usan el formato abierto `SKILL.md`, en `<datos>/skills/<nombre>/`.
 - «Buscar en GitHub» encuentra repositorios por tema o abre uno por su enlace. Solo se descarga
   el texto, nunca sus programas, y queda apagada hasta que la leas y la actives.
@@ -197,7 +274,10 @@ conviene revisar.
 calidad y el tramo que quieras; 720p pesa como mucho 1,6 GB por hora. «Descargar y sacar clips» sigue
 solo hasta el final.
 
-También se puede **seguir a streamers**: cada 10 minutos Nexora mira si alguno terminó un
+Al buscar un canal se ve como en Kick: su portada, su foto y si está en directo, con sus directos
+grabados por día. Al elegir uno, una tira muestra qué parte se va a descargar.
+
+También se puede **seguir a streamers** (un clic en uno lista sus directos): cada 10 minutos Nexora mira si alguno terminó un
 directo, lo descarga y saca los clips en segundo plano, de uno en uno y sin interrumpir el
 trabajo del usuario. Tiene que estar abierta (puede estar minimizada); al abrirla recupera
 hasta 3 directos por canal. Los clips quedan en `Directos de Kick/<directo>/`.
@@ -248,6 +328,8 @@ recompile las vistas.
 │       ├── window.rs     # ventana, pestañas, canal de actualizaciones entre hilos
 │       ├── state.rs      # AppState / Action (sin tipos gpui)
 │       ├── studio.rs     # pestaña Crear clips
+│       ├── history.rs    # pestaña Mis clips
+│       ├── review.rs     # elegir los momentos antes de cortar
 │       ├── editor.rs     # pestaña Editar video
 │       ├── skills.rs     # pestaña Skills
 │       ├── kick.rs       # pestaña Directos de Kick
@@ -255,27 +337,32 @@ recompile las vistas.
 │       ├── setup.rs      # pestaña Equipo y modelos
 │       ├── assistant.rs  # pestaña Asistente (chat)
 │       ├── providers.rs  # pestaña IA (proveedores y tokens)
+│       ├── usage.rs      # pestaña IA → Uso (tokens, gasto y límite)
 │       ├── input.rs (+ input/area.rs)  # campos de texto (adaptado de gpui examples/input.rs, Apache-2.0)
+│       ├── page.rs       # cabecera de cada página: título, pestañas y acciones
 │       ├── widgets.rs    # botones, selectores, casillas, barra de progreso
 │       └── theme.rs
 └── src/
     ├── main.rs                 # argumentos, ventana o modo consola, llamada a cada bind
     ├── app/                    # unión entre la ventana y la lógica
     │   ├── session.rs          # estado compartido UI ↔ hilos (Arc<Mutex>, guard())
-    │   ├── studio.rs           # bind de Crear clips: videos, opciones, lanzar/cancelar
+    │   ├── studio.rs           # bind de Crear clips: videos, opciones, lanzar/cancelar (+ studio/review.rs: el trabajo espera a que se elijan los momentos)
     │   ├── editor.rs           # bind de Editar video: abrir, vista previa, exportar
     │   ├── skills.rs           # bind de Skills
-    │   ├── kick.rs (+ kick/watch.rs)  # bind de Kick y vigilancia de streamers
+    │   ├── kick.rs (+ kick/{watch,profile}.rs)  # bind de Kick, vigilancia y fotos de los canales
     │   ├── social.rs           # bind de Redes: vincular, escribir con IA, publicar
+    │   ├── library.rs          # bind del catálogo de Ollama: versiones y descarga
     │   ├── setup.rs            # bind de Equipo: detección, herramientas, preparar modelos
     │   └── cli.rs              # --hardware, --prepare, --process
     ├── ai/                     # todo lo de IA
     │   ├── whisper.rs          # transcripción con whisper.cpp
     │   ├── models.rs           # catálogo y descarga de modelos Whisper
     │   ├── llm.rs              # Ollama y búsqueda de momentos (local o proveedor)
-    │   ├── moments.rs          # prompt, extracción y normalización de momentos
+    │   ├── llm/library.rs      # lectura del catálogo de ollama.com
+    │   ├── moments.rs (+ moments/rating.rs: notas)  # prompt, extracción y normalización de momentos
     │   ├── skills.rs (+ skills/github.rs)  # guías para la IA y descarga de GitHub
-    │   ├── providers.rs (+ providers/catalog.rs)   # IAs disponibles y modelos Strands
+    │   ├── providers.rs (+ providers/catalog.rs, models.rs: precios)  # IAs disponibles y modelos Strands
+    │   ├── usage.rs            # tokens y gasto de cada día
     │   └── assistant.rs (+ assistant/tools.rs, tests.rs)  # agente Strands
     ├── video/                  # edición
     │   ├── media.rs (+ media/encoder.rs)  # FFmpeg/FFprobe, codificador por hardware
@@ -284,8 +371,11 @@ recompile las vistas.
     │   ├── compose.rs          # clip en edición: filtros de vista previa y exportación
     │   ├── player.rs           # reproducción de la vista previa
     │   ├── recipe.rs           # cómo se hizo cada clip
-    │   ├── kick.rs             # directos grabados de Kick
-    │   └── pipeline.rs (+ pipeline/preflight, transcription, analysis, editing, report)
+    │   ├── history.rs          # historial de clips (historial.json)
+    │   ├── microphone.rs       # pista del micrófono, si se grabó aparte
+    │   ├── loudness.rs         # volumen del audio, para puntuar momentos
+    │   ├── kick.rs (+ kick/channel.rs)  # directos grabados y canales de Kick
+    │   └── pipeline.rs (+ pipeline/preflight, transcription, voices, analysis, editing, report)
     ├── social/                 # redes: oauth, cuentas, youtube, tiktok, instagram, x
     ├── system/                 # el equipo
     │   ├── hardware.rs (+ hardware/windows.rs, linux.rs, macos.rs)
@@ -294,6 +384,9 @@ recompile las vistas.
         ├── home.rs             # carpeta de datos y ajustes JSON
         ├── diagnostics.rs      # registro con rotación a 1 MiB
         ├── fsx.rs              # escritura atómica, nombres de archivo seguros
+        ├── awake.rs            # el equipo no se duerme mientras trabaja
+        ├── disk.rs             # espacio libre antes de descargar
+        ├── instance.rs         # una sola ventana por carpeta de datos
         ├── process.rs          # búsqueda y ejecución de herramientas (cancelable)
         └── secrets.rs          # tokens en el almacén seguro del sistema
 ```

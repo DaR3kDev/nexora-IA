@@ -90,6 +90,19 @@ impl Drop for TempDir {
     }
 }
 
+/// The same path or, if there is already a file, "name_2.mp4", "name_3.mp4"…
+pub fn free_path(path: &Path) -> std::path::PathBuf {
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, extension) = (part(path.file_stem()), part(path.extension()));
+    let mut free = path.to_path_buf();
+    let mut n = 2;
+    while free.exists() {
+        free = path.with_file_name(format!("{stem}_{n}.{extension}"));
+        n += 1;
+    }
+    free
+}
+
 /// Safe file name on Windows, macOS and Linux (at most 40 characters).
 pub fn sanitize_file_name(text: &str) -> String {
     let cleaned: String = text
@@ -132,6 +145,20 @@ mod tests {
         atomic_write(&path, b"nuevo").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"nuevo");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("nexora-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("01_v1.5_Oso.mp4");
+        assert_eq!(free_path(&path), path);
+        std::fs::write(&path, b"x").unwrap();
+        let second = dir.join("01_v1.5_Oso_2.mp4");
+        assert_eq!(free_path(&path), second);
+        std::fs::write(&second, b"x").unwrap();
+        assert_eq!(free_path(&path), dir.join("01_v1.5_Oso_3.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

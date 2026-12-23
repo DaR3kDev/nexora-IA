@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
+use nexora_ui::{LineKind, TextLook};
 
 use crate::ai::Ollama;
 use crate::ai::models;
+use crate::ai::moments::rating::Keep;
 use crate::app::setup;
 use crate::infra::home;
 use crate::system::hardware;
@@ -15,6 +17,7 @@ use crate::system::profile::Profile;
 use crate::video::editor::Layout;
 use crate::video::media::encoder;
 use crate::video::pipeline::{self, Event, Job};
+use crate::video::quality::Quality;
 
 pub const HELP: &str = "\
 Nexora IA — editor de clips con IA local
@@ -32,12 +35,17 @@ Opciones de --process:
   -o, --output CARPETA     Carpeta de salida (por defecto: <carpeta del video>/nexora_clips)
   --layout FORMATO         original | horizontal | vertical | split   (por defecto: original)
   --camera N               Posición de la cámara en split: 1 arriba-izq, 2 arriba-der, 3 abajo-izq, 4 abajo-der
+  --quality CALIDAD        auto | 1080p | 2k | 4k   (por defecto: auto, la del video original)
   --max-clip SEGUNDOS      Duración máxima de cada clip, 5-90 (por defecto: 90)
+  --clips CUÁNTOS          mejores | todos | un número por video (por defecto: mejores)
   --montage                Une todos los clips en montaje_final.mp4
   --subtitles              Pone subtítulos con lo que se dice en cada clip
-  --skills                 Usa las skills activadas en la app
+  --subtitle-style DISEÑO  viral | caja | impacto | karaoke | neón | cine | clásico
+                           (por defecto: el elegido en la app; también pone los subtítulos)
+  --skills                 Usa las skills activadas en la app y lo que opinaste de otros clips
   --niche TEXTO            Nicho o tema de los videos
   --language CÓDIGO        Idioma del audio (por defecto: es)
+  --mic-track N            Pista de audio con tu voz: 1, 2, 3… (0: la encuentra sola)
   --ollama-model MODELO    Fuerza un modelo de Ollama
   --whisper-model MODELO   Fuerza un modelo de Whisper (tiny-q5_1, base-q5_1, small-q5_1, medium-q5_0, large-v3-turbo-q5_0)
   --software-encoder       No usar codificación por hardware (solo libx264)
@@ -64,12 +72,16 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
     let mut output = None;
     let mut layout = "original".to_string();
     let mut camera = 2usize;
+    let mut quality = Quality::Auto;
     let mut max_clip = 90.0;
+    let mut keep = Keep::Best;
     let mut montage = false;
     let mut subtitles = false;
+    let mut look = TextLook::from(&settings.look);
     let mut use_skills = false;
     let mut niche = String::new();
     let mut language = settings.language.clone();
+    let mut microphone = settings.microphone;
     let mut ollama_model = None;
     let mut whisper_model = None;
     let mut software_encoder = settings.software_encoder;
@@ -86,16 +98,51 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
             "-o" | "--output" => output = Some(PathBuf::from(value(arg)?)),
             "--layout" => layout = value(arg)?.to_lowercase(),
             "--camera" => camera = value(arg)?.parse().context("--camera debe ser 1-4")?,
+            "--quality" => {
+                quality = match value(arg)?.to_lowercase().as_str() {
+                    "auto" => Quality::Auto,
+                    "1080" | "1080p" => Quality::FullHd,
+                    "2k" | "1440" | "1440p" => Quality::TwoK,
+                    "4k" | "2160" | "2160p" => Quality::FourK,
+                    _ => bail!("--quality debe ser auto, 1080p, 2k o 4k"),
+                }
+            }
             "--max-clip" => {
                 max_clip = value(arg)?
                     .parse()
                     .context("--max-clip debe ser un número")?
             }
+            "--clips" => {
+                keep = match value(arg)?.as_str() {
+                    "mejores" => Keep::Best,
+                    "todos" => Keep::All,
+                    number => Keep::Top(
+                        number
+                            .parse()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .context("--clips debe ser mejores, todos o un número")?,
+                    ),
+                }
+            }
             "--montage" => montage = true,
             "--subtitles" => subtitles = true,
+            "--subtitle-style" => {
+                subtitles = true;
+                let name = value(arg)?.to_lowercase();
+                (_, look) = TextLook::designs()
+                    .into_iter()
+                    .find(|(known, _)| known.to_lowercase() == name)
+                    .context("--subtitle-style: ese diseño no existe")?;
+            }
             "--skills" => use_skills = true,
             "--niche" => niche = value(arg)?,
             "--language" => language = value(arg)?,
+            "--mic-track" => {
+                microphone = value(arg)?
+                    .parse()
+                    .context("--mic-track debe ser un número")?
+            }
             "--ollama-model" => ollama_model = Some(value(arg)?),
             "--whisper-model" => whisper_model = Some(value(arg)?),
             "--software-encoder" => software_encoder = true,
@@ -127,16 +174,25 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
         videos,
         output_dir: output,
         layout: Layout::from_index(index, camera - 1),
+        quality,
         montage,
         subtitles,
+        look,
         skills: if use_skills {
             crate::app::skills::active(&crate::infra::home::load_settings())
         } else {
             Vec::new()
         },
         niche,
+        taste: if use_skills {
+            crate::ai::taste::load(&crate::infra::home::taste_file())
+        } else {
+            Vec::new()
+        },
         max_clip_secs: max_clip,
+        keep,
         language,
+        microphone,
         ollama_model,
         remote_ai: None,
         whisper_model,
@@ -165,7 +221,7 @@ pub fn attach_console() {
 
 fn detect() -> (hardware::Hardware, Profile) {
     let hw = hardware::detect();
-    let profile = Profile::for_hardware(&hw);
+    let profile = Profile::for_this(&hw);
     (hw, profile)
 }
 
@@ -204,7 +260,7 @@ pub fn run(command: Command) -> Result<()> {
             for tool in tools {
                 println!("{}…", tool.name());
                 let log = |line: String| println!("  {}", line.trim());
-                match installer::install(tool, &profile, &log, None)? {
+                match installer::install(tool, &profile, &log, &|_, _| {}, None)? {
                     installer::Outcome::Installed => println!("  Instalado."),
                     installer::Outcome::Started => println!("  En marcha."),
                     installer::Outcome::OpenedPage(url) => {
@@ -253,11 +309,13 @@ pub fn run(command: Command) -> Result<()> {
             let enc = encoder::choose(&profile, software_encoder);
             let cancel = AtomicBool::new(false);
             let emit = |event: Event| match event {
-                Event::Log(line) => println!("{line}"),
-                Event::Progress { .. } => {}
-                Event::Clip(clip) => println!("   ✓ {}", clip.path.display()),
+                Event::Log(LineKind::Step, line) => println!("\n{line}"),
+                Event::Log(LineKind::Warning, line) => println!("  Aviso: {line}"),
+                Event::Log(_, line) => println!("  {line}"),
+                Event::Clip(clip) => println!("  ✓ {}", clip.path.display()),
+                _ => {}
             };
-            let summary = pipeline::run(&job, &profile, &enc, &emit, &cancel)?;
+            let summary = pipeline::run(&job, &profile, &enc, &emit, None, &cancel)?;
             if let Some(m) = summary.montage {
                 println!("Montaje: {}", m.display());
             }

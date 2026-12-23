@@ -54,5 +54,8 @@ pub fn write(output_dir: &Path, d: &ReportData) -> Result<()> {
             })
             .collect(),
     };
-    fsx::write_json(&output_dir.join("resumen_ia.json"), &report)
+    fsx::write_json(
+        &fsx::free_path(&output_dir.join("resumen_ia.json")),
+        &report,
+    )
 }

@@ -1,26 +1,37 @@
 //! "Crear clips": the video list, edit options and the clip job. The functions are public so
 //! the assistant can do the same things the buttons do.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nexora_ui::{Action, AppState, Bindings, ClipResult, DURATION_SECS, Ui, VideoItem};
+use nexora_ui::{
+    Action, AppState, Bindings, ClipResult, DURATION_SECS, LineKind, LookOf, Place, TextLook,
+    Toast, Ui, VideoItem, WindowSize,
+};
 
 use crate::ai::assistant;
+use crate::ai::moments::rating::Keep;
 use crate::ai::providers::{self, ProviderKind};
+use crate::ai::{taste, whisper};
 use crate::app::session::{Shared, UiMutexExt};
 use crate::app::skills;
+use crate::app::{fonts, history, notice};
 use crate::infra::home::{self, Settings};
 use crate::infra::process::is_cancelled;
-use crate::infra::{awake, diagnostics, notify};
+use crate::infra::{awake, diagnostics, notify, process};
 use crate::video::editor::Layout;
-use crate::video::pipeline::{self, Event, Job};
+use crate::video::pipeline::{self, Event, Job, Proposal};
+use crate::video::quality::Quality;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "flv", "m4v", "ts", "wmv",
 ];
+
+mod review;
+mod samples;
 
 /// Initial view state from saved settings.
 pub fn initial_state(settings: &Settings) -> AppState {
@@ -30,14 +41,26 @@ pub fn initial_state(settings: &Settings) -> AppState {
             || std::env::var_os("NEXORA_ONBOARDING").is_some_and(|v| v == "1"),
         ..Default::default()
     };
+    state.window = settings
+        .window
+        .map(|(width, height, maximized)| WindowSize {
+            width,
+            height,
+            maximized,
+        });
     state.studio.layout_index = settings.layout.min(3);
     state.studio.camera_index = settings.camera_preset.min(3);
+    state.studio.quality_index = settings.quality.min(3);
     state.studio.duration_index = DURATION_SECS
         .iter()
         .position(|d| *d == settings.max_clip_secs)
         .unwrap_or(3);
+    state.studio.count_index = settings.clip_count.min(3);
+    state.studio.microphone = settings.microphone.min(4);
     state.studio.montage = settings.montage;
+    state.studio.ask_first = settings.ask_first;
     state.studio.subtitles = settings.subtitles;
+    state.studio.look = (&settings.look).into();
     state.studio.niche = settings.niche.clone();
     state.studio.output_dir = settings.output_dir.clone();
     state
@@ -94,6 +117,8 @@ pub fn add_videos(session: &Shared, ui: &Ui, paths: &[PathBuf]) -> usize {
     let added = s.videos.len() - before;
     let list = videos_view(&s.videos);
     ui.update(move |st| st.studio.videos = list);
+    drop(s);
+    samples::refresh(session, ui);
     added
 }
 
@@ -105,6 +130,8 @@ pub fn clear_videos(session: &Shared, ui: &Ui) -> bool {
     }
     s.videos.clear();
     ui.update(|st| st.studio.videos.clear());
+    drop(s);
+    samples::refresh(session, ui);
     true
 }
 
@@ -113,9 +140,12 @@ pub fn clear_videos(session: &Shared, ui: &Ui) -> bool {
 pub struct Options {
     pub layout: Option<usize>,
     pub camera: Option<usize>,
+    pub quality: Option<usize>,
     pub max_clip_secs: Option<u32>,
+    pub clip_count: Option<usize>,
     pub montage: Option<bool>,
     pub subtitles: Option<bool>,
+    pub look: Option<TextLook>,
     pub output_dir: Option<PathBuf>,
 }
 
@@ -128,6 +158,9 @@ pub fn apply_options(session: &Shared, ui: &Ui, o: Options) -> u32 {
     if let Some(v) = o.camera {
         s.settings.camera_preset = v.min(3);
     }
+    if let Some(v) = o.quality {
+        s.settings.quality = v.min(3);
+    }
     if let Some(v) = o.max_clip_secs {
         // Snap to the durations the editor offers.
         s.settings.max_clip_secs = *DURATION_SECS
@@ -135,11 +168,17 @@ pub fn apply_options(session: &Shared, ui: &Ui, o: Options) -> u32 {
             .min_by_key(|d| d.abs_diff(v))
             .unwrap_or(&60);
     }
+    if let Some(v) = o.clip_count {
+        s.settings.clip_count = v.min(3);
+    }
     if let Some(v) = o.montage {
         s.settings.montage = v;
     }
     if let Some(v) = o.subtitles {
         s.settings.subtitles = v;
+    }
+    if let Some(look) = &o.look {
+        s.settings.look = look.into();
     }
     if let Some(dir) = o.output_dir {
         s.settings.output_dir = Some(dir);
@@ -149,12 +188,18 @@ pub fn apply_options(session: &Shared, ui: &Ui, o: Options) -> u32 {
     ui.update(move |st| {
         st.studio.layout_index = view.layout_index;
         st.studio.camera_index = view.camera_index;
+        st.studio.quality_index = view.quality_index;
         st.studio.duration_index = view.duration_index;
+        st.studio.count_index = view.count_index;
         st.studio.montage = view.montage;
         st.studio.subtitles = view.subtitles;
+        st.studio.look = view.look;
         st.studio.output_dir = view.output_dir;
     });
-    s.settings.max_clip_secs
+    let secs = s.settings.max_clip_secs;
+    drop(s);
+    samples::refresh(session, ui);
+    secs
 }
 
 pub fn cancel(session: &Shared, ui: &Ui) {
@@ -168,13 +213,14 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
             Action::AddVideos(paths) => {
                 let added = add_videos(&session, ui, paths);
                 if !state.studio.running {
-                    let message = match added {
-                        0 => "Ninguno de esos archivos es un video nuevo (mp4, mov, mkv, webm…)."
-                            .to_string(),
-                        1 => "Se agregó 1 video.".to_string(),
-                        n => format!("Se agregaron {n} videos."),
-                    };
-                    ui.update(move |st| st.studio.status = message);
+                    ui.update(move |st| match added {
+                        0 => st.toast(
+                            Toast::info("No hay videos nuevos ahí")
+                                .text("Valen mp4, mov, mkv o webm que no estén ya en la lista"),
+                        ),
+                        1 => st.studio.status = "Se agregó 1 video".into(),
+                        n => st.studio.status = format!("Se agregaron {n} videos"),
+                    });
                 }
             }
             Action::RemoveVideo(index) => {
@@ -184,6 +230,8 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
                 }
                 let list = videos_view(&s.videos);
                 ui.update(move |st| st.studio.videos = list);
+                drop(s);
+                samples::refresh(&session, ui);
             }
             Action::ClearVideos => {
                 clear_videos(&session, ui);
@@ -199,34 +247,49 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
                 let mut s = session.guard();
                 s.settings.layout = state.studio.layout_index;
                 s.settings.camera_preset = state.studio.camera_index;
+                s.settings.quality = state.studio.quality_index;
                 s.settings.max_clip_secs = DURATION_SECS[state.studio.duration_index.min(3)];
+                s.settings.clip_count = state.studio.count_index;
+                s.settings.microphone = state.studio.microphone;
                 s.settings.montage = state.studio.montage;
+                s.settings.ask_first = state.studio.ask_first;
                 s.settings.subtitles = state.studio.subtitles;
+                s.settings.look = (&state.studio.look).into();
                 save(&s.settings);
+                drop(s);
+                samples::refresh(&session, ui);
+            }
+            Action::AddFont(path, LookOf::Clips) => {
+                let session = session.clone();
+                let look = state.studio.look.clone();
+                fonts::add(path.clone(), ui, move |font, ui| {
+                    let look = Some(TextLook { font, ..look });
+                    let options = Options {
+                        look,
+                        ..Default::default()
+                    };
+                    apply_options(&session, ui, options);
+                });
             }
             Action::Start => {
                 if let Err(reason) = start(&session, ui) {
-                    ui.update(move |st| st.studio.status = reason);
+                    let toast = notice::blocked(&reason);
+                    ui.update(move |st| st.toast(toast));
                 }
             }
+            Action::ReviewChanged => review::refresh(&state.studio.review),
+            Action::ReviewDone => review::finish(&state.studio.review),
             Action::Cancel => cancel(&session, ui),
             Action::OpenOutput => {
                 if let Some(dir) = &state.studio.last_output {
                     let _ = open::that_detached(dir);
                 }
             }
-            Action::OpenClip(index) => {
-                if let Some(clip) = state.studio.results.get(*index) {
-                    let _ = open::that_detached(&clip.path);
-                }
+            Action::OpenClip(clip) => {
+                let _ = open::that_detached(clip);
             }
-            Action::RevealClip(index) => {
-                if let Some(dir) = state
-                    .studio
-                    .results
-                    .get(*index)
-                    .and_then(|c| c.path.parent())
-                {
+            Action::RevealClip(clip) => {
+                if let Some(dir) = clip.parent() {
                     let _ = open::that_detached(dir);
                 }
             }
@@ -257,7 +320,7 @@ pub fn start(session: &Shared, ui: &Ui) -> Result<(), String> {
 }
 
 pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Result<(), String> {
-    let (job, profile, encoder, cancel) = {
+    let (job, profile, encoder, cancel, ask_first) = {
         let mut s = session.guard();
         if s.running {
             return Err("Ya hay un trabajo en marcha.".into());
@@ -268,6 +331,18 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
         let (Some(profile), Some(encoder)) = (s.profile.clone(), s.encoder.clone()) else {
             return Err("Todavía se está analizando el equipo; espera unos segundos.".into());
         };
+        // Before the clips of the last time leave the page.
+        let ffmpeg = process::find("ffmpeg").is_some() && process::find("ffprobe").is_some();
+        let missing: Vec<&str> = [
+            ("FFmpeg", ffmpeg),
+            ("whisper.cpp", whisper::locate().is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, ok)| (!ok).then_some(name))
+        .collect();
+        if !missing.is_empty() {
+            return Err(format!("Falta instalar {}", missing.join(" y ")));
+        }
         let ollama_model = s
             .settings
             .providers
@@ -285,12 +360,17 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
                 None => s.settings.output_dir.clone(),
             },
             layout: Layout::from_index(s.settings.layout, s.settings.camera_preset),
+            quality: Quality::from_index(s.settings.quality),
             montage: s.settings.montage,
             subtitles: s.settings.subtitles,
+            look: (&s.settings.look).into(),
             skills: skills::active(&s.settings),
             niche: s.settings.niche.clone(),
+            taste: taste::load(&home::taste_file()),
             max_clip_secs: s.settings.max_clip_secs as f64,
+            keep: Keep::from_index(s.settings.clip_count),
             language: s.settings.language.clone(),
+            microphone: s.settings.microphone,
             ollama_model,
             remote_ai: providers::remote_for_job(&s.settings, Some(&profile)),
             whisper_model: s.settings.whisper_model.clone(),
@@ -302,58 +382,114 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
         s.job_progress = 0.0;
         s.last_error = None;
         s.cancel.store(false, Ordering::Relaxed);
-        (job, profile, encoder, s.cancel.clone())
+        // Nobody may be there for a job that began on its own.
+        let ask_first = s.settings.ask_first && background.is_none();
+        (job, profile, encoder, s.cancel.clone(), ask_first)
     };
 
     ui.update(|st| {
         st.studio.running = true;
         st.studio.progress = 0.0;
         st.studio.status = "Iniciando…".into();
-        st.studio.log.clear();
+        st.studio.work.begin();
         st.studio.eta.clear();
         st.studio.results.clear();
+        st.studio.pictures.clear();
     });
 
     let session = session.clone();
     let ui = ui.clone();
     thread::spawn(move || {
-        let _awake = awake::keep();
+        let awake = RefCell::new(Some(awake::keep()));
         let started = Instant::now();
+        // What the user takes to choose says nothing about the work left.
+        let waited = Cell::new(Duration::ZERO);
         let emit = |event: Event| match event {
-            Event::Log(line) => ui.update(move |st| st.studio.push_log(line)),
-            Event::Progress { fraction, label } => {
+            Event::Log(kind, line) => ui.update(move |st| st.studio.work.log(kind, line)),
+            Event::Sound {
+                video,
+                name,
+                secs,
+                levels,
+            } => ui.update(move |st| st.studio.work.sound(video, name, secs, &levels)),
+            Event::Heard { start, end, text } => {
+                ui.update(move |st| st.studio.work.heard(start, end, text))
+            }
+            Event::Spotted { video, moments } => {
+                ui.update(move |st| st.studio.work.spotted(video, moments))
+            }
+            Event::Video(video) => ui.update(move |st| st.studio.work.video = video),
+            Event::Progress {
+                step,
+                fraction,
+                label,
+            } => {
                 {
                     let mut s = session.guard();
                     s.job_progress = fraction;
                     s.job_status = label.clone();
                 }
-                let eta = remaining(started.elapsed(), fraction);
+                let eta = remaining(started.elapsed().saturating_sub(waited.get()), fraction);
                 ui.update(move |st| {
+                    st.studio.work.step = step;
                     st.studio.progress = fraction;
                     st.studio.status = label;
                     st.studio.eta = eta;
                 })
             }
-            Event::Clip(clip) => ui.update(move |st| {
-                st.studio.last_output = clip.path.parent().map(PathBuf::from);
-                let result = ClipResult {
-                    title: clip.title,
-                    source: clip.source,
-                    secs: clip.secs.round().max(0.0) as u32,
-                    note: clip.note,
-                    path: clip.path,
-                };
-                // The montage goes first: it is the video most people want.
-                if result.title == "Montaje final" {
-                    st.studio.results.insert(0, result);
-                } else {
-                    st.studio.results.push(result);
-                }
-            }),
+            Event::Clip(clip) => {
+                history::show_picture(clip.path.clone(), history::SCREEN, &ui, |st, path, p| {
+                    st.studio.pictures.insert(path, p);
+                });
+                ui.update(move |st| {
+                    st.studio.last_output = clip.path.parent().map(PathBuf::from);
+                    let result = ClipResult {
+                        title: clip.title,
+                        source: clip.source,
+                        secs: clip.secs.round().max(0.0) as u32,
+                        score: clip.score,
+                        note: clip.note,
+                        path: clip.path,
+                        answer: None,
+                    };
+                    // The montage goes first: it is the video most people want.
+                    if result.title == "Montaje final" {
+                        st.studio.results.insert(0, result);
+                    } else {
+                        // The best ones first; those without a score, as they come.
+                        let at = st
+                            .studio
+                            .results
+                            .iter()
+                            .position(|r| r.score < result.score)
+                            .unwrap_or(st.studio.results.len());
+                        st.studio.results.insert(at, result);
+                    }
+                })
+            }
         };
         // Whisper needs the RAM: free the assistant's local model first.
         assistant::release_local_model(&session);
-        let result = pipeline::run(&job, &profile, &encoder, &emit, &cancel);
+        let choose = |proposal: Proposal| {
+            // The computer may sleep while nobody answers.
+            awake.take();
+            let since = Instant::now();
+            notify::send(
+                "Elige tus momentos",
+                "La IA ya terminó. Abre Nexora, mira los momentos y corta los que quieras.",
+            );
+            ui.update(|st| {
+                st.studio.eta.clear();
+                st.toast(Toast::info("Elige qué momentos se cortan").go("Elegir", Place::Clips));
+            });
+            let chosen = review::ask(&job, proposal, &ui, &cancel);
+            waited.set(since.elapsed());
+            awake.replace(Some(awake::keep()));
+            chosen
+        };
+        let review: Option<pipeline::Review> = if ask_first { Some(&choose) } else { None };
+        let result =
+            process::guarded(|| pipeline::run(&job, &profile, &encoder, &emit, review, &cancel));
 
         let (status, error) = match &result {
             Ok(summary) => (
@@ -404,30 +540,50 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
                 Err(_) => Finish::Failed,
             });
         }
+        let toast = match &result {
+            Ok(summary) => Some(match summary.clips.len() {
+                0 => Toast::info("No salió ningún clip")
+                    .text("La IA no encontró momentos buenos. Prueba con «Todos» o cambia el tema"),
+                1 => Toast::done("1 clip listo").go("Ver clip", Place::Clips),
+                n => Toast::done(format!("{n} clips listos")).go("Ver clips", Place::Clips),
+            }),
+            Err(e) if is_cancelled(e) => Some(Toast::info("Clips cancelados")),
+            Err(e) => {
+                let toast = notice::failed("No se pudieron sacar los clips", e);
+                Some(if auto_help && toast.button.is_none() {
+                    toast.go("Ver cómo arreglarlo", Place::Assistant)
+                } else {
+                    toast
+                })
+            }
+        };
+        history::refresh(&session, &ui);
         ui.update(move |st| {
+            if let Some(toast) = toast {
+                st.toast(toast);
+            }
             st.studio.running = false;
             st.studio.eta.clear();
             match result {
                 Ok(summary) => {
+                    st.studio.work.step = 3;
                     st.studio.progress = 1.0;
                     st.studio.status = match &summary.montage {
-                        Some(m) => format!(
-                            "Listo: {} clips y montaje {}",
-                            summary.clips.len(),
-                            m.display()
-                        ),
-                        None => format!("Listo: {} clip(s) generados", summary.clips.len()),
+                        Some(_) => format!("{} clips y el montaje, listos", summary.clips.len()),
+                        None if summary.clips.len() == 1 => "1 clip listo".into(),
+                        None => format!("{} clips listos", summary.clips.len()),
                     };
                     st.studio.last_output = Some(summary.output_dir);
                 }
                 Err(e) if is_cancelled(&e) => {
                     st.studio.status = "Cancelado".into();
-                    st.studio.push_log("Proceso cancelado por el usuario.");
+                    st.studio.work.log(LineKind::Warning, "Cancelado");
                 }
                 Err(e) => {
                     diagnostics::write(&format!("error: {e:#}"));
-                    st.studio.status = "Error (ver registro)".into();
-                    st.studio.push_log(format!("ERROR: {e:#}"));
+                    st.studio.status = "No se pudieron sacar los clips".into();
+                    st.studio.work.failed = true;
+                    st.studio.work.log(LineKind::Error, format!("{e:#}"));
                 }
             }
         });

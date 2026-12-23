@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use crate::infra::process::check;
 
@@ -42,6 +43,18 @@ pub fn to_file(
     progress: &dyn Fn(u64, u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    to_file_checked(url, target, None, progress, cancel)
+}
+
+/// The same; with the SHA-256 the file must have, another one is deleted.
+pub fn to_file_checked(
+    url: &str,
+    target: &Path,
+    sha256: Option<&str>,
+    progress: &dyn Fn(u64, u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut hasher = sha256.map(|_| Sha256::new());
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -75,6 +88,9 @@ pub fn to_file(
             break;
         }
         file.write_all(&buf[..n])?;
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&buf[..n]);
+        }
         done += n as u64;
         let mb = done / (1024 * 1024);
         if mb != last_mb {
@@ -88,6 +104,35 @@ pub fn to_file(
         let _ = std::fs::remove_file(&part);
         bail!("Descarga incompleta ({done} de {total} bytes): {url}");
     }
+    if let (Some(hasher), Some(expected)) = (hasher, sha256)
+        && !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+    {
+        let _ = std::fs::remove_file(&part);
+        bail!("El archivo descargado no es el esperado y se borró: {url}");
+    }
     std::fs::rename(&part, target)?;
     Ok(())
+}
+
+#[test]
+fn a_file_that_is_not_the_expected_one_is_deleted() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = server.accept().unwrap();
+            let _ = socket.read(&mut [0; 4096]);
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhola",
+            );
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("nexora-sum-{}", std::process::id()));
+    let target = dir.join("modelo.bin");
+    let get = |sum: &str| to_file_checked(&url, &target, Some(sum), &|_, _| {}, None);
+    assert!(get(&"0".repeat(64)).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    get("b221d9dbb083a7f33428d7c2a3c3198ae925614d70210e28716ccaa7cd4ddb79").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"hola");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -145,6 +145,14 @@ impl Hardware {
     }
 }
 
+/// RAM free right now, in MB. `None` if the system does not tell.
+pub fn free_ram_mb() -> Option<u64> {
+    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+    let memory = MemoryRefreshKind::nothing().with_ram();
+    let sys = System::new_with_specifics(RefreshKind::nothing().with_memory(memory)).ok()?;
+    Some(sys.available_memory() / (1024 * 1024)).filter(|mb| *mb > 0)
+}
+
 pub(crate) const LIMIT: Duration = Duration::from_secs(6);
 
 /// Detects CPU, RAM and GPUs.

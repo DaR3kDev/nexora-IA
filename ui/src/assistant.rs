@@ -1,13 +1,17 @@
 //! "Asistente" page: a chat with an AI agent that can operate the app for the user.
 
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, IntoElement, ParentElement, Styled, div,
-    prelude::*, px, relative, rgb,
+    AnyElement, Context, ElementId, Focusable, FontWeight, IntoElement, ParentElement, Styled, div,
+    prelude::*, px, relative, rems, rgb, transparent_black,
 };
 
+use crate::icons::{icon, tooltip};
+use crate::markdown::markdown;
 use crate::state::{Action, QUICK_PROMPTS, Role};
 use crate::theme::{self, Tone};
-use crate::widgets::{badge, banner, button, caption, dot};
+use crate::widgets::{
+    Reachable, banner, button, button_with_key, caption, dot, mark, quiet_button,
+};
 use crate::window::{MainWindow, Tab};
 
 impl MainWindow {
@@ -23,76 +27,71 @@ impl MainWindow {
         }
         self.assistant_input
             .update(cx, |input, cx| input.clear(window, cx));
+        let field = self.assistant_input.focus_handle(cx);
+        window.focus(&field, cx);
         self.dispatch(Action::AssistantSend(text));
         cx.notify();
     }
 
-    /// Welcome screen with suggestion cards, shown before the first message.
+    /// What can be asked, shown before the first message.
     fn assistant_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let cards = QUICK_PROMPTS.iter().enumerate().map(|(i, prompt)| {
+        const ICONS: [&str; 4] = ["setup", "clips", "info", "clock"];
+        let rows = QUICK_PROMPTS.iter().enumerate().map(|(i, prompt)| {
             div()
                 .id(ElementId::NamedInteger("quick".into(), i as u64))
-                .w(relative(0.48))
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(theme::PANEL))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_3()
+                .rounded_md()
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(transparent_black())
                 .text_sm()
+                .reachable()
                 .cursor_pointer()
-                .hover(|s| s.border_color(rgb(theme::ACCENT)).bg(rgb(theme::RAISED)))
+                .hover(|s| s.bg(rgb(theme::RAISED)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.send_to_assistant(prompt.to_string(), window, cx)
                 }))
-                .child(*prompt)
+                .child(icon(ICONS[i % ICONS.len()]).text_color(rgb(theme::MUTED)))
+                .child(div().flex_1().min_w_0().child(*prompt))
         });
-        div()
-            .flex_1()
+        let welcome = div()
+            .flex_shrink_0()
+            .my_auto()
             .flex()
             .flex_col()
-            .justify_center()
-            .items_center()
-            .gap_4()
-            .px_6()
+            .py_4()
             .child(
                 div()
-                    .size(px(48.))
-                    .rounded_xl()
-                    .bg(rgb(theme::ACCENT_SOFT))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::ACCENT_HOVER))
-                    .child("N"),
+                    .px_3()
+                    .text_2xl()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Cuéntame qué clips necesitas"),
             )
             .child(
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("¿Qué quieres crear hoy?"),
-            )
-            .child(
-                div()
-                    .max_w(px(520.))
+                    .px_3()
+                    .pt_2()
+                    .pb_5()
+                    .max_w(rems(35.))
                     .text_sm()
                     .text_color(rgb(theme::MUTED))
-                    .text_center()
                     .child(
                         "Puedo buscar tus videos, elegir el formato, generar los clips y explicarte \
-                         cualquier error. Escribe con tus palabras o prueba una de estas ideas:",
+                         cualquier error. Escribe con tus palabras o empieza por una de estas:",
                     ),
             )
-            .child(
-                div()
-                    .max_w(px(640.))
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_2()
-                    .children(cards),
-            )
+            .children(rows);
+        div()
+            .id("welcome")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(welcome)
             .into_any_element()
     }
 
@@ -104,12 +103,11 @@ impl MainWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .px_4()
+            .gap_4()
             .py_4()
             .overflow_y_scroll()
             .track_scroll(&self.chat_scroll);
-        for m in &a.messages {
+        for (n, m) in a.messages.iter().enumerate() {
             list = list.child(match m.role {
                 Role::User => div().flex().justify_end().child(
                     div()
@@ -117,8 +115,7 @@ impl MainWindow {
                         .px_4()
                         .py_2()
                         .rounded_xl()
-                        .bg(rgb(theme::ACCENT))
-                        .text_color(rgb(0xffffff))
+                        .bg(rgb(theme::RAISED))
                         .text_sm()
                         .child(m.text.clone()),
                 ),
@@ -130,34 +127,26 @@ impl MainWindow {
                         div()
                             .flex_shrink_0()
                             .size(px(28.))
-                            .rounded_lg()
-                            .bg(rgb(theme::ACCENT_SOFT))
+                            .mt_1()
                             .flex()
                             .justify_center()
                             .items_center()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::ACCENT_HOVER))
-                            .child("N"),
+                            .child(mark(20.)),
                     )
                     .child(
                         div()
-                            .max_w(relative(0.82))
-                            .px_4()
+                            .flex_1()
+                            .min_w_0()
                             .py_2()
-                            .rounded_xl()
-                            .bg(rgb(theme::PANEL))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
                             .text_sm()
-                            .child(m.text.clone()),
+                            .child(markdown(("answer", n), &m.text)),
                     ),
                 Role::Tool => div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .pl(px(40.))
-                    .child(dot(Tone::Accent))
+                    .child(dot(Tone::Neutral))
                     .child(caption(m.text.clone())),
                 Role::Error => div().pl(px(40.)).child(banner(
                     Tone::Error,
@@ -185,45 +174,11 @@ impl MainWindow {
         let empty = self.state.assistant.messages.is_empty() && !thinking;
         let provider = self.state.assistant.provider_label.clone();
 
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(caption("IA en uso:"))
-            .child(badge(
-                if provider.is_empty() {
-                    "…".to_string()
-                } else {
-                    provider
-                },
-                Tone::Accent,
-            ))
-            .child(
-                div()
-                    .id("change-ai")
-                    .text_xs()
-                    .text_color(rgb(theme::ACCENT_HOVER))
-                    .cursor_pointer()
-                    .hover(|s| s.underline())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Providers;
-                        cx.notify();
-                    }))
-                    .child("Cambiar"),
-            )
-            .child(div().flex_1())
-            .when(!empty, |d| {
-                d.child(button(
-                    "new-chat",
-                    "Nueva conversación",
-                    false,
-                    !thinking,
-                    cx.listener(|this, _, _, cx| {
-                        this.dispatch(Action::AssistantClear);
-                        cx.notify();
-                    }),
-                ))
-            });
+        // "Llama local (Ollama) · qwen2.5:7b": here the model is enough.
+        let model = match provider.rsplit(" · ").next() {
+            Some(model) if !model.is_empty() => model.to_string(),
+            _ => "Elegir IA".into(),
+        };
 
         let body = if empty {
             self.assistant_welcome(cx)
@@ -231,64 +186,108 @@ impl MainWindow {
             self.assistant_messages()
         };
 
+        let send = if thinking {
+            button(
+                "stop",
+                "Detener",
+                false,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.dispatch(Action::AssistantStop);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        } else {
+            button_with_key(
+                "send",
+                "Enviar",
+                Some("Enter"),
+                true,
+                true,
+                cx.listener(|this, _, window, cx| {
+                    let text = this.assistant_input.read(cx).text();
+                    this.send_to_assistant(text, window, cx);
+                }),
+            )
+            .into_any_element()
+        };
+        // Which AI answers is part of what is being sent.
         let composer = div()
+            .flex_shrink_0()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_2()
             .p_2()
             .rounded_xl()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::RAISED))
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .child(div().flex_1().child(self.assistant_input.clone()))
-            .child(if thinking {
-                button(
-                    "stop",
-                    "Detener",
-                    false,
-                    true,
-                    cx.listener(|this, _, _, cx| {
-                        this.dispatch(Action::AssistantStop);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element()
-            } else {
-                button(
-                    "send",
-                    "Enviar",
-                    true,
-                    true,
-                    cx.listener(|this, _, window, cx| {
-                        let text = this.assistant_input.read(cx).text();
-                        this.send_to_assistant(text, window, cx);
-                    }),
-                )
-                .into_any_element()
-            });
+            .border_color(rgb(theme::HOVER))
+            .child(self.assistant_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("change-ai")
+                            .min_w_0()
+                            .h(gpui::rems(theme::CONTROL_HEIGHT / 16.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(transparent_black())
+                            .reachable()
+                            .text_sm()
+                            .text_color(rgb(theme::MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go_to(Tab::Providers, cx);
+                                this.show_usage(0, cx);
+                            }))
+                            .tooltip(tooltip(format!("{provider}. Pulsa para cambiar de IA")))
+                            .child(icon("ai").size(px(16.)).text_color(rgb(theme::MUTED)))
+                            .child(div().min_w_0().truncate().child(model)),
+                    )
+                    .child(quiet_button(
+                        "see-usage",
+                        "Ver uso",
+                        cx.listener(|this, _, _, cx| this.open_usage(cx)),
+                    ))
+                    .child(div().flex_1())
+                    .child(send),
+            );
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(toolbar)
+            .items_center()
+            .px(px(self.screen.padding()))
+            .pb_4()
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
+                    .max_w(rems(47.5))
                     .flex()
                     .flex_col()
-                    .rounded_xl()
-                    .bg(rgb(theme::SIDEBAR))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(body),
+                    .gap_3()
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+                    .child(composer)
+                    .when(!self.screen.short(), |d| {
+                        d.child(
+                            caption(
+                                "Con la IA local (Ollama) todo queda en tu equipo. Con una IA en la nube, \
+                                 tus mensajes se envían a ese servicio.",
+                            )
+                            .px_3(),
+                        )
+                    }),
             )
-            .child(composer)
-            .child(caption(
-                "Con la IA local (Ollama) todo queda en tu equipo. Con una IA en la nube, tus mensajes \
-                 se envían a ese servicio.",
-            ))
     }
 }

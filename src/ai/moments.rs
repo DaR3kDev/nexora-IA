@@ -1,4 +1,4 @@
-//! Moment selection logic, ported from `core/moment_finder.py`: the prompt, tolerant
+//! Moment selection logic: the prompt, tolerant
 //! JSON extraction from the model's answer, and normalisation of the moments.
 
 use std::sync::OnceLock;
@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 
 use crate::ai::whisper::Segment;
 
-mod speech;
+pub mod rating;
+pub mod speech;
 
 pub use speech::{snap, windows};
 
@@ -22,6 +23,13 @@ pub struct Moment {
     pub end: f64,
     #[serde(rename = "titulo")]
     pub title: String,
+    /// From 0 to 100; `None` if the AI could not rate it.
+    #[serde(
+        rename = "puntuacion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub score: Option<u8>,
     #[serde(flatten)]
     pub notes: Notes,
 }
@@ -120,7 +128,8 @@ fn first<'a>(item: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
 /// One segment as "[12.0s - 15.3s] text"; `None` if it has no text.
 fn format_line(seg: &Segment) -> Option<String> {
     let text = seg.text.trim();
-    (!text.is_empty()).then(|| {
+    // The AI would take the lines of a character for the streamer's.
+    (!text.is_empty() && !seg.game).then(|| {
         format!(
             "[{:.1}s - {:.1}s] {}",
             seg.start,
@@ -152,9 +161,16 @@ pub fn build_prompt(
     d: Durations,
     transcript: &str,
     guide: Option<&str>,
+    before: &str,
 ) -> String {
     let ideal_max = 60.0_f64.min(d.max);
     let ideal_min = 25.0_f64.min(ideal_max);
+    let before = match before {
+        "" => String::new(),
+        before => {
+            format!("\nJusto antes de este tramo se dijo (no elijas nada de aquí): «{before}»\n")
+        }
+    };
     // The extra fields are only asked for when a skill gives them a meaning.
     let (guide, fields) = match guide {
         Some(guide) => (
@@ -182,7 +198,7 @@ Ejemplo de estructura:
     {{"inicio": 120.0, "fin": 165.0, "titulo": "Persecución policial y caos al volante"{fields}}}
   ]
 }}
-{guide}
+{guide}{before}
 Transcripción:
 {transcript}
 "#,
@@ -216,7 +232,9 @@ pub fn extract_json_array(raw: &str) -> Vec<Map<String, Value>> {
         match value {
             Value::Array(items) => return objects(items),
             Value::Object(map) => {
-                for key in ["momentos", "clips", "segments", "results", "data"] {
+                for key in [
+                    "momentos", "notas", "parecido", "clips", "segments", "results", "data",
+                ] {
                     if let Some(Value::Array(items)) = map.get(key) {
                         return objects(items.clone());
                     }
@@ -314,6 +332,7 @@ pub fn normalize(
             start: round2(start),
             end: round2(end),
             title,
+            score: None,
             notes: Notes::read(item),
         });
         if out.len() >= max_clips {
@@ -328,6 +347,7 @@ pub fn normalize(
                 start: round2(range_min),
                 end: round2(range_max.min(range_min + target)),
                 title: "Momento destacado del bloque".into(),
+                score: None,
                 notes: Notes::default(),
             });
         }
@@ -388,6 +408,7 @@ mod tests {
                 start: 600.0,
                 end: 645.0,
                 title: "Momento destacado del bloque".into(),
+                score: None,
                 notes: Notes::default(),
             }]
         );
@@ -408,12 +429,14 @@ mod tests {
             start: 0.0,
             end: 2.0,
             text: "hola".into(),
+            ..Default::default()
         }];
-        let p = build_prompt(0.0, 2.0, 1, D, &format_segments(&segs, 7000), None);
+        let p = build_prompt(0.0, 2.0, 1, D, &format_segments(&segs, 7000), None, "");
         assert!(p.contains("[0.0s - 2.0s] hola"));
         assert!(p.contains("entre 20 y 90 segundos"));
         assert!(!p.contains("patron_aplicado"));
-        let p = build_prompt(0.0, 2.0, 1, D, "x", Some("Guía de terror"));
+        let p = build_prompt(0.0, 2.0, 1, D, "x", Some("Guía de terror"), "hola");
+        assert!(p.contains("no elijas nada de aquí): «hola»"));
         assert!(p.contains("Guía de terror") && p.contains(r#""patron_aplicado": "…""#));
     }
 }

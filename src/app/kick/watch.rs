@@ -10,9 +10,10 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use nexora_ui::{Action, Bindings, KICK_HOURS, Ui};
+use nexora_ui::{Action, Bindings, Download, KICK_HOURS, KickStreamer, Toast, Ui};
 
-use super::{folder, name, work};
+use super::{folder, megabytes, name, profile, work};
+use crate::ai::usage::short;
 use crate::app::session::{Shared, UiMutexExt};
 use crate::app::studio::{self, Background, Finish};
 use crate::infra::home::{self, KickSettings, Streamer};
@@ -52,7 +53,14 @@ fn change(session: &Shared, ui: &Ui, f: impl FnOnce(&mut KickSettings)) {
 fn show(settings: &KickSettings, ui: &Ui) {
     let k = settings.clone();
     ui.update(move |st| {
-        st.kick.streamers = k.streamers.into_iter().map(|s| s.channel).collect();
+        st.kick.streamers = k
+            .streamers
+            .into_iter()
+            .map(|s| KickStreamer {
+                last: kick::local_day(&s.last).map(short).unwrap_or_default(),
+                channel: s.channel,
+            })
+            .collect();
         st.kick.auto = k.auto;
         st.kick.auto_quality = k.quality;
         st.kick.auto_hours = k.hours;
@@ -91,17 +99,24 @@ fn download(
         _ => f64::MAX,
     };
     let channel = &recording.channel;
+    say(ui, format!("Descargando el nuevo directo de {channel}"));
+    let download = Download::working(recording.title.clone(), "Preparando la descarga…");
+    ui.update(move |st| st.kick.auto_download = Some(download));
+    let size = megabytes(quality, recording, 0.0, to);
     let last = std::cell::Cell::new(-1);
     let progress = |share: f32| {
-        let percent = (share * 100.0) as i32;
-        if last.replace(percent) != percent {
-            say(
-                ui,
-                format!("Descargando el nuevo directo de {channel}: {percent} %"),
-            );
+        let step = (share * 1000.0) as i32;
+        if last.replace(step) != step {
+            ui.update(move |st| {
+                if let Some(d) = &mut st.kick.auto_download {
+                    d.measure_share(share, size);
+                }
+            });
         }
     };
-    kick::save(quality, 0.0, to, video, &progress, cancel)
+    let result = kick::save(quality, 0.0, to, video, &progress, cancel);
+    ui.update(|st| st.kick.auto_download = None);
+    result
 }
 
 /// Downloads one stream, unless it already was, and waits until its clips are made.
@@ -173,6 +188,7 @@ fn round(
     let mut problem = None;
     for streamer in streamers {
         check(Some(cancel))?;
+        profile::load(&streamer.channel, ui);
         let list = match kick::recordings(&streamer.channel) {
             Ok(list) => list,
             Err(e) => {
@@ -278,25 +294,34 @@ pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
                 }
                 let link = kick::link(text);
                 let session = session.clone();
-                work(ui, "Buscando el canal…", move |ui| {
-                    let channel = match link {
-                        Some(Link::Channel(c) | Link::Recording { channel: c, .. }) => c,
-                        None => anyhow::bail!("Escribe el nombre del canal o su enlace de Kick"),
-                    };
-                    // Those already published are not new.
-                    let last = kick::recordings(&channel)?
-                        .into_iter()
-                        .map(|r| r.started)
-                        .max()
-                        .unwrap_or_default();
-                    let text = format!("Ahora sigues a {channel}.");
-                    change(&session, ui, |k| {
-                        if k.streamers.iter().all(|s| s.channel != channel) {
-                            k.streamers.push(Streamer { channel, last });
-                        }
-                    });
-                    Ok(text)
-                });
+                work(
+                    ui,
+                    "Buscando el canal…",
+                    "No se pudo seguir el canal",
+                    move |ui| {
+                        let channel = match link {
+                            Some(Link::Channel(c) | Link::Recording { channel: c, .. }) => c,
+                            None => {
+                                anyhow::bail!("Escribe el nombre del canal o su enlace de Kick")
+                            }
+                        };
+                        // Those already published are not new.
+                        let last = kick::recordings(&channel)?
+                            .into_iter()
+                            .map(|r| r.started)
+                            .max()
+                            .unwrap_or_default();
+                        profile::load_all(vec![channel.clone()], ui);
+                        let toast = Toast::done(format!("Ahora sigues a {channel}"));
+                        change(&session, ui, |k| {
+                            if k.streamers.iter().all(|s| s.channel != channel) {
+                                k.streamers.push(Streamer { channel, last });
+                            }
+                        });
+                        ui.update(move |st| st.toast(toast));
+                        Ok(String::new())
+                    },
+                );
             }
             Action::KickUnfollow(channel) => {
                 change(&session, ui, |k| {
@@ -333,6 +358,7 @@ fn only_later_streams_are_new() {
         title: "Directo".into(),
         started: started.into(),
         secs: 60.0,
+        ..Default::default()
     };
     let list = || {
         ["05", "04", "03", "02", "01"]

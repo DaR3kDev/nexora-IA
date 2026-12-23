@@ -105,7 +105,12 @@ fn writes_with_the_local_ai() {
         .remove(0);
     println!("{}", ai.model);
     let said = "No puede ser, quedaba un segundo y la metió desde la mitad de la cancha. Ganamos el torneo.";
-    let answer = complete(&ai, &prompt("Final del torneo", said, None)).unwrap();
+    let answer = complete(
+        &ai,
+        &prompt("Final del torneo", said, None),
+        crate::ai::usage::Area::Texts,
+    )
+    .unwrap();
     crate::ai::Ollama::new().unload(&ai.model);
     let (title, text) = parse(&answer).unwrap();
     println!("{title}\n{text}");

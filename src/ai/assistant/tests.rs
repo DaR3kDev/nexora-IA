@@ -81,6 +81,7 @@ fn agent_calls_app_tools_through_openai_compatible_server() {
         model: "m".into(),
         base_url: Some(url),
         key: None,
+        context: 0,
     };
     let mut agent = build_agent(&resolved, &session, &ui).unwrap();
     let rt = providers::runtime().unwrap();
@@ -107,7 +108,43 @@ fn agent_calls_app_tools_through_openai_compatible_server() {
 
 #[test]
 fn labels_for_every_tool() {
-    for name in ["estado_app", "generar_clips", "abrir_carpeta"] {
+    for name in ["estado_app", "generar_clips", "abrir_carpeta", "ver_clips"] {
         assert!(!tool_label(name).starts_with("Usando"));
     }
+}
+
+/// A conversation with the local AI and the data of `NEXORA_HOME`:
+/// `cargo test talks_with_the_local_ai -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs Ollama and its model"]
+fn talks_with_the_local_ai() {
+    let settings = crate::infra::home::load_settings();
+    let profile = crate::system::profile::Profile::for_this(&crate::system::hardware::detect());
+    let mut resolved = providers::resolve(ProviderKind::Ollama, &settings, Some(&profile));
+    if std::env::var_os("NEXORA_SMALL").is_some() {
+        resolved.context = 0;
+    }
+    let session: Shared = Default::default();
+    session.guard().settings = settings;
+    let (ui, _updates) = Ui::detached();
+    let mut agent = build_agent(&resolved, &session, &ui).unwrap();
+    let rt = providers::runtime().unwrap();
+    for text in [
+        "Hola. Me llamo Ana y mi personaje favorito es Trevor.",
+        "Mira mis últimos 12 clips y dime cuál publicarías primero y por qué, en dos frases.",
+        "¿Cómo te dije que me llamo y cuál es mi personaje favorito?",
+    ] {
+        let before = providers::used(&agent);
+        rt.block_on(chat(&mut agent, text, &ui)).unwrap();
+        let after = providers::used(&agent);
+        let reply = agent.messages().last().map(|m| format!("{m:?}"));
+        println!(
+            "> {text}\n{}\n  [{} preguntas, {} tokens leídos]\n",
+            reply.unwrap_or_default(),
+            after.calls - before.calls,
+            after.input - before.input
+        );
+    }
+    let _ = rt.block_on(agent.shutdown());
+    crate::ai::Ollama::new().unload_chat(&resolved.model);
 }
