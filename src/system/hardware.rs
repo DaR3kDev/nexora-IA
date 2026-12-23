@@ -28,6 +28,8 @@ pub enum Vendor {
 }
 
 impl Vendor {
+    /// macOS does not give the PCI id, only the name.
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn from_pci(id: u32) -> Self {
         match id {
             0x10de => Self::Nvidia,
@@ -296,6 +298,7 @@ pub(crate) fn is_integrated(vendor: Vendor, name: &str, vram_mb: Option<u64>) ->
 }
 
 /// Virtual adapters that are not real GPUs.
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn ignored_adapter(name: &str) -> bool {
     let n = name.to_lowercase();
     [
