@@ -96,8 +96,13 @@ aparece un aviso en la barra lateral y en **Equipo y modelos → Nexora** con el
 ejecutable y se reinicia. Si algo falla se conserva la versión actual. Ajustes, modelos y
 tokens no se tocan.
 
-Para publicar una versión: sube `version` en `Cargo.toml`, pasa `developer` a `main`, crea la etiqueta
-`nexora-vX.Y.Z` con ese mismo número y súbela. `release.yml` repite las pruebas, compila Windows, macOS y Linux y
+Para publicar una versión:
+
+1. En una rama, sube `version` en `Cargo.toml` y en `ui/Cargo.toml` (el CI exige que coincidan) y llévala a `developer`.
+2. Pasa `developer` a `main` con un pull request.
+3. En `main`, crea la etiqueta `nexora-vX.Y.Z` con ese mismo número y súbela.
+
+`release.yml` comprueba que la etiqueta coincida y salga de `main`, repite las pruebas, compila Windows, macOS y Linux y
 adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
@@ -392,7 +397,23 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
 
-Se trabaja en `developer`. Cada cambio en `developer` o `main`, y cada pull request, pasa por
+### Ramas
+
+`rama → developer → main`, siempre con pull request. A `main` solo llega `developer` (o `hotfix/…` en una
+urgencia). Una vez por equipo, activa la comprobación que se hace antes de subir: impide subir directo a `main` o
+`developer`, y pasa formato, clippy y pruebas si cambió el código.
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Para que GitHub también lo exija: **Settings → Rules → Rulesets → New ruleset → Import a ruleset** y elige
+`.github/rulesets/ramas.json`.
+
+Dependabot (`.github/dependabot.yml`) busca versiones nuevas y abre pull requests hacia `developer`: cada lunes
+las de Cargo (las pequeñas juntas; las mayores y gpui, aparte) y cada mes las de GitHub Actions y Rust. No une nada solo.
+
+Cada cambio en `developer` o `main`, y cada pull request, pasa por
 `.github/workflows/ci.yml`: formato, clippy y pruebas en los tres sistemas. Al subir a esas ramas deja
 también los ejecutables para probar en **Actions → la ejecución → Artifacts** (14 días). `tests/process.rs`
 ejecuta el trabajo completo; necesita FFmpeg y, si no está, se omite.
