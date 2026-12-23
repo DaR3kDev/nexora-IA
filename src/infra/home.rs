@@ -133,7 +133,7 @@ pub struct Settings {
     pub layout: usize,
     pub camera_preset: usize,
     /// The camera drawn by the user, when the preset is the last one.
-    pub camera_box: crate::video::editor::Rect,
+    pub camera_box: crate::video::clip::editor::Rect,
     /// 0 automatic, 1 1080p, 2 2K, 3 4K.
     pub quality: usize,
     pub max_clip_secs: u32,

@@ -13,8 +13,9 @@ use crate::infra::fsx::TempDir;
 use crate::infra::home;
 use crate::infra::process::{check, is_cancelled};
 use crate::system::profile::Profile;
-use crate::video::loudness::{self, Track};
-use crate::video::{media, microphone};
+use crate::video::audio::loudness::{self, Track};
+use crate::video::audio::microphone;
+use crate::video::media;
 
 /// What there is in the audio of each video.
 pub struct Heard {

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::moments::{self, Durations, Moment, rating};
 use crate::ai::providers::ProviderKind;
-use crate::ai::usage::{self, Area, Tokens};
+use crate::ai::providers::usage::{self, Area, Tokens};
 use crate::ai::whisper::Segment;
 use crate::infra::process::{check, is_cancelled};
 use crate::infra::{diagnostics, home};

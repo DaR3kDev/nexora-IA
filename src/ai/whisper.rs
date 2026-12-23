@@ -6,6 +6,7 @@
 //! process per audio block, so the model's memory is freed between blocks and is never
 //! resident at the same time as the LLM.
 
+pub mod models;
 pub mod vulkan;
 
 use std::path::{Path, PathBuf};

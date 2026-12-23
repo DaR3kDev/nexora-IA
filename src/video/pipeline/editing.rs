@@ -12,10 +12,10 @@ use crate::ai::whisper::Segment;
 use crate::infra::fsx::{self, TempDir};
 use crate::infra::process::check;
 use crate::infra::{disk, home};
-use crate::video::editor::{self, CutRequest, Layout};
-use crate::video::history::{self, Past};
+use crate::video::clip::editor::{self, CutRequest, Layout};
+use crate::video::clip::history::{self, Past};
+use crate::video::clip::recipe::{self, Recipe};
 use crate::video::media::{self, encoder::EncoderConfig};
-use crate::video::recipe::{self, Recipe};
 use crate::video::subtitles::look::{self, Look};
 use crate::video::subtitles::{self, Style};
 
