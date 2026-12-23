@@ -104,6 +104,17 @@ jobs:
           cd dist
           if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
           $sum "$name" > "$name.sha256"
+      # Para instalar la primera vez; después la app se actualiza con el ejecutable de arriba.
+      - name: Instalador
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          arch=$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')
+          case "$RUNNER_OS" in
+            Windows) MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DVersion=$version" 'packaging\windows.iss' ;;
+            macOS) sh packaging/macos.sh "$version" "$arch" ;;
+            Linux) sh packaging/linux.sh "$arch" ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: NexoraIA-${{ runner.os }}

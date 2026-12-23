@@ -88,6 +88,19 @@ Las herramientas se buscan en: la variable `NEXORA_<NOMBRE>` (p. ej. `NEXORA_WHI
 carpeta `bin/` junto al ejecutable, `<datos>/bin`, el `PATH` y las carpetas donde instalan
 `winget` y Homebrew (para encontrar lo recién instalado sin reiniciar la app).
 
+## Instalar Nexora
+
+En cada versión publicada hay un instalador por sistema:
+
+| Sistema | Archivo | Cómo |
+|---|---|---|
+| Windows | `NexoraIA-instalador-windows-x86_64.exe` | ábrelo; no pide permisos de administrador |
+| macOS (Apple Silicon) | `NexoraIA-instalador-macos-aarch64.dmg` | arrastra la app a **Aplicaciones** |
+| Linux | `NexoraIA-instalador-linux-x86_64.tar.gz` | descomprime y ejecuta `sh instalar.sh` (`--quitar` para quitarla) |
+
+Todavía no llevan un certificado de pago, así que Windows y macOS avisan la primera vez que se abren. También se puede
+usar el ejecutable suelto. Los instaladores se arman con lo que hay en `packaging/`.
+
 ## Actualizar Nexora
 
 Al abrir, Nexora busca una versión nueva en las releases de GitHub del proyecto. Si la hay,

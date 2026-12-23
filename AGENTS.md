@@ -56,6 +56,9 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Errores con `anyhow`; escritura de archivos con `fsx::atomic_write`; registro con
   `diagnostics::write`.
 
+- `packaging/`: los instaladores de cada sistema, que arma el CI. Instalan para el usuario, sin administrador, para que
+  el actualizador pueda reemplazar el ejecutable.
+
 ## Reglas
 
 - Poca RAM: Whisper y la IA nunca cargados a la vez; nada de leer videos enteros en memoria.

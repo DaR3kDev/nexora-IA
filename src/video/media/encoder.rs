@@ -229,3 +229,92 @@ pub fn choose(profile: &Profile, software_only: bool) -> EncoderConfig {
     }
     software
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::hardware::{Gpu, Hardware};
+
+    fn profile(vendor: Option<Vendor>) -> Profile {
+        let mut profile = Profile::for_hardware(&Hardware {
+            os: "windows",
+            arch: "x86_64",
+            cpu: "prueba".into(),
+            cpu_vendor: Vendor::Amd,
+            physical_cores: 4,
+            threads: 8,
+            ram_total_mb: 16 * 1024,
+            ram_available_mb: 8 * 1024,
+            gpus: Vec::new(),
+        });
+        profile.gpu = vendor.map(|vendor| Gpu {
+            vendor,
+            name: "prueba".into(),
+            vram_mb: Some(8192),
+            integrated: false,
+        });
+        profile
+    }
+
+    #[test]
+    fn the_card_of_the_computer_is_tried_first_and_only_once() {
+        let nvidia = candidates(&profile(Some(Vendor::Nvidia)));
+        assert_eq!(nvidia[0], Encoder::Nvenc);
+        for vendor in [
+            None,
+            Some(Vendor::Nvidia),
+            Some(Vendor::Amd),
+            Some(Vendor::Intel),
+        ] {
+            let list = candidates(&profile(vendor));
+            // The processor is what is left when all of them fail.
+            assert!(!list.contains(&Encoder::Software));
+            for e in &list {
+                assert_eq!(list.iter().filter(|x| *x == e).count(), 1, "{list:?}");
+            }
+        }
+        #[cfg(windows)]
+        assert_eq!(candidates(&profile(Some(Vendor::Amd)))[0], Encoder::Amf);
+        #[cfg(target_os = "linux")]
+        assert_eq!(candidates(&profile(Some(Vendor::Amd)))[0], Encoder::Vaapi);
+    }
+
+    #[test]
+    fn forcing_the_processor_needs_no_card() {
+        let mut profile = profile(Some(Vendor::Nvidia));
+        profile.ffmpeg_threads = 2;
+        let config = choose(&profile, true);
+        assert_eq!(config.encoder, Encoder::Software);
+        let args = config.video_args((1080, 1920)).join(" ");
+        assert!(
+            args.starts_with("-c:v libx264") && args.ends_with("-threads 2"),
+            "{args}"
+        );
+        assert!(config.input_args().is_empty());
+        assert_eq!(config.read_args(), ["-threads", "2"]);
+    }
+
+    #[test]
+    fn a_card_that_fails_gives_way_to_the_processor() {
+        let card = EncoderConfig {
+            encoder: Encoder::Vaapi,
+            ..EncoderConfig::software(&profile(None))
+        };
+        assert!(card.final_filter().contains("hwupload"));
+        assert_eq!(card.input_args()[0], "-vaapi_device");
+        let software = card.as_software();
+        assert_eq!(software.final_filter(), "format=yuv420p");
+        assert!(software.input_args().is_empty());
+    }
+
+    #[test]
+    fn apple_gets_more_data_for_bigger_videos() {
+        let config = EncoderConfig {
+            encoder: Encoder::VideoToolbox,
+            ..EncoderConfig::software(&profile(None))
+        };
+        let rate = |size| config.video_args(size)[3].clone();
+        assert_eq!(rate((320, 240)), "2000k");
+        assert_eq!(rate((1920, 1080)), "12441k");
+    }
+}

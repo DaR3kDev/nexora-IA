@@ -316,6 +316,8 @@ pub enum Finish {
 pub struct Background {
     pub video: PathBuf,
     pub output_dir: PathBuf,
+    /// Instead of the one in the options.
+    pub camera: Option<Camera>,
     pub done: std::sync::mpsc::Sender<Finish>,
 }
 
@@ -366,7 +368,12 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
             },
             layout: Layout::from_index(
                 s.settings.layout,
-                Camera::new(s.settings.camera_preset, s.settings.camera_box),
+                background
+                    .as_ref()
+                    .and_then(|b| b.camera)
+                    .unwrap_or_else(|| {
+                        Camera::new(s.settings.camera_preset, s.settings.camera_box)
+                    }),
             ),
             quality: Quality::from_index(s.settings.quality),
             montage: s.settings.montage,
