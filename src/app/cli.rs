@@ -8,18 +8,20 @@ use nexora_ui::{LineKind, TextLook};
 
 use crate::ai::Ollama;
 use crate::ai::moments::rating::Keep;
+use crate::ai::whisper;
 use crate::ai::whisper::models;
+use crate::app::installer;
 use crate::app::pages::setup;
+use crate::app::settings;
 use crate::infra::home;
 use crate::system::hardware;
-use crate::system::installer;
 use crate::system::profile::Profile;
 use crate::video::clip::editor::{Camera, Layout, Rect};
 use crate::video::clip::quality::Quality;
 use crate::video::media::encoder;
 use crate::video::pipeline::{self, Event, Job};
 
-pub const HELP: &str = "\
+const HELP: &str = "\
 Nexora IA — editor de clips con IA local
 
 Uso:
@@ -67,6 +69,60 @@ pub enum Command {
     Help,
 }
 
+/// What the program was opened for.
+#[allow(clippy::large_enum_variant)] // built once at start-up
+pub enum Start {
+    Window,
+    Cli(Command),
+}
+
+pub fn arguments() -> Result<Start> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--home") {
+        ensure!(i + 1 < args.len(), "Falta la carpeta de --home");
+        home::set_override(PathBuf::from(args.remove(i + 1)));
+        args.remove(i);
+    }
+    let Some(first) = args.first().cloned() else {
+        return Ok(Start::Window);
+    };
+    Ok(Start::Cli(match first.as_str() {
+        "-h" | "--help" => Command::Help,
+        "--hardware" => {
+            ensure!(args.len() == 1, "--hardware no admite más argumentos");
+            Command::Hardware
+        }
+        "--prepare" => {
+            ensure!(args.len() == 1, "--prepare no admite más argumentos");
+            Command::Prepare
+        }
+        "--install" => {
+            let tools = if args.len() == 1 {
+                vec![
+                    installer::Tool::Ffmpeg,
+                    installer::Tool::Whisper,
+                    installer::Tool::Ollama,
+                ]
+            } else {
+                args[1..]
+                    .iter()
+                    .map(|a| match a.to_lowercase().as_str() {
+                        "ffmpeg" => Ok(installer::Tool::Ffmpeg),
+                        "whisper" | "whisper.cpp" => Ok(installer::Tool::Whisper),
+                        "ollama" => Ok(installer::Tool::Ollama),
+                        other => Err(anyhow::anyhow!(
+                            "Herramienta desconocida: {other} (usa ffmpeg, whisper u ollama)"
+                        )),
+                    })
+                    .collect::<Result<_>>()?
+            };
+            Command::Install(tools)
+        }
+        "--process" => parse_process(&args[1..])?,
+        other => anyhow::bail!("Argumento desconocido: {other}\n\n{}", HELP),
+    }))
+}
+
 /// "2" is a corner; "72,0,28,35", a place in hundredths of the video.
 fn parse_camera(text: &str) -> Result<Camera> {
     const HELP: &str = "--camera debe ser 1-4 o X,Y,ANCHO,ALTO en % del video";
@@ -107,8 +163,8 @@ fn the_camera_is_a_corner_or_a_place() {
     }
 }
 
-pub fn parse_process(args: &[String]) -> Result<Command> {
-    let settings = home::load_settings();
+fn parse_process(args: &[String]) -> Result<Command> {
+    let settings = settings::load();
     let mut videos = Vec::new();
     let mut output = None;
     let mut layout = "original".to_string();
@@ -219,7 +275,7 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
         subtitles,
         look,
         skills: if use_skills {
-            crate::app::pages::skills::active(&crate::infra::home::load_settings())
+            crate::app::pages::skills::active(&crate::app::settings::load())
         } else {
             Vec::new()
         },
@@ -261,7 +317,7 @@ pub fn attach_console() {
 
 fn detect() -> (hardware::Hardware, Profile) {
     let hw = hardware::detect();
-    let profile = Profile::for_this(&hw);
+    let profile = Profile::with(&hw, whisper::vulkan::usable());
     (hw, profile)
 }
 
@@ -277,7 +333,7 @@ pub fn run(command: Command) -> Result<()> {
                 println!("{line}");
             }
             println!("\nPerfil: {}", profile.summary());
-            let settings = home::load_settings();
+            let settings = settings::load();
             let enc = encoder::choose(&profile, settings.software_encoder);
             println!(
                 "Bloques de {:.0} s, contexto IA {} tokens, FFmpeg {} hilos",
@@ -312,7 +368,7 @@ pub fn run(command: Command) -> Result<()> {
         }
         Command::Prepare => {
             let (_, profile) = detect();
-            let settings = home::load_settings();
+            let settings = settings::load();
             let whisper = settings
                 .whisper_model
                 .clone()

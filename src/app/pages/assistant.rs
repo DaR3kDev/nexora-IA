@@ -134,7 +134,7 @@ pub fn explain_failure(error: &str) {
 pub fn release_local_model(session: &Shared) {
     let r = {
         let s = session.guard();
-        providers::active(&s.settings, s.profile.as_ref())
+        s.settings.active_ai(s.profile.as_ref())
     };
     if r.kind == ProviderKind::Ollama {
         Ollama::at(r.base_url.as_deref()).unload_chat(&r.model);
@@ -182,7 +182,7 @@ fn run_worker(
 
         let wanted = {
             let s = session.guard();
-            providers::active(&s.settings, s.profile.as_ref())
+            s.settings.active_ai(s.profile.as_ref())
         };
         if agent.as_ref().is_none_or(|(r, _)| *r != wanted) {
             if let Some((_, mut old)) = agent.take() {

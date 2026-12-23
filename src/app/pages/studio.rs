@@ -8,22 +8,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nexora_ui::{
-    Action, AppState, Bindings, ClipResult, DURATION_SECS, LineKind, LookOf, Place, TextLook,
-    Toast, Ui, VideoItem, WindowSize,
+    Action, AppState, Bindings, CAMERA_DRAWN, ClipResult, DURATION_SECS, LineKind, LookOf, Place,
+    TextLook, Toast, Ui, VideoItem, WindowSize,
 };
 
-use crate::ai::assistant;
 use crate::ai::moments::rating::Keep;
 use crate::ai::moments::taste;
-use crate::ai::providers::{self, ProviderKind};
+use crate::ai::providers::ProviderKind;
 use crate::ai::whisper;
+use crate::app::pages::assistant;
 use crate::app::pages::history;
 use crate::app::pages::skills;
 use crate::app::session::{Shared, UiMutexExt};
+use crate::app::settings::{self, Settings};
 use crate::app::{fonts, notice};
-use crate::infra::home::{self, Settings};
+use crate::infra::home;
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, notify, process};
+use crate::video::clip::camera;
 use crate::video::clip::editor::{Camera, Layout};
 use crate::video::clip::quality::Quality;
 use crate::video::pipeline::{self, Event, Job, Proposal};
@@ -74,7 +76,7 @@ fn videos_view(videos: &[PathBuf]) -> Vec<VideoItem> {
 }
 
 fn save(settings: &Settings) {
-    if let Err(e) = home::save_settings(settings) {
+    if let Err(e) = settings::save(settings) {
         diagnostics::write(&format!("no se pudieron guardar los ajustes: {e:#}"));
     }
 }
@@ -205,6 +207,40 @@ pub fn apply_options(session: &Shared, ui: &Ui, o: Options) -> u32 {
     secs
 }
 
+/// Looks for the camera in the first video and leaves it marked, to be corrected by hand.
+fn find_camera(session: &Shared, ui: &Ui) {
+    let Some(video) = session.guard().videos.first().cloned() else {
+        return;
+    };
+    ui.update(|st| st.studio.finding_camera = true);
+    let (session, ui) = (session.clone(), ui.clone());
+    thread::spawn(move || {
+        let found = camera::find(&video);
+        if let Ok(Some(place)) = &found {
+            let mut s = session.guard();
+            s.settings.camera_preset = CAMERA_DRAWN;
+            s.settings.camera_box = *place;
+            save(&s.settings);
+        }
+        ui.update(move |st| {
+            st.studio.finding_camera = false;
+            let toast = match found {
+                Ok(Some(place)) => {
+                    st.studio.camera_index = CAMERA_DRAWN;
+                    st.studio.camera_box = place.into();
+                    Toast::done("Cámara encontrada")
+                        .text("Si no quedó bien, arrastra sobre la imagen para corregirla")
+                }
+                Ok(None) => Toast::need("No se encontró la cámara")
+                    .text("Elige una esquina o márcala tú con «Marcarla…»"),
+                Err(e) => notice::failed("No se pudo buscar la cámara", &e),
+            };
+            st.toast(toast);
+        });
+        samples::refresh(&session, &ui);
+    });
+}
+
 pub fn cancel(session: &Shared, ui: &Ui) {
     session.guard().cancel.store(true, Ordering::Relaxed);
     ui.update(|st| st.studio.status = "Cancelando…".into());
@@ -263,6 +299,11 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
                 drop(s);
                 samples::refresh(&session, ui);
             }
+            Action::FindCamera => {
+                if !state.studio.finding_camera {
+                    find_camera(&session, ui);
+                }
+            }
             Action::AddFont(path, LookOf::Clips) => {
                 let session = session.clone();
                 let look = state.studio.look.clone();
@@ -315,6 +356,8 @@ pub enum Finish {
 pub struct Background {
     pub video: PathBuf,
     pub output_dir: PathBuf,
+    /// Instead of the one in the options.
+    pub camera: Option<Camera>,
     pub done: std::sync::mpsc::Sender<Finish>,
 }
 
@@ -365,7 +408,12 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
             },
             layout: Layout::from_index(
                 s.settings.layout,
-                Camera::new(s.settings.camera_preset, s.settings.camera_box),
+                background
+                    .as_ref()
+                    .and_then(|b| b.camera)
+                    .unwrap_or_else(|| {
+                        Camera::new(s.settings.camera_preset, s.settings.camera_box)
+                    }),
             ),
             quality: Quality::from_index(s.settings.quality),
             montage: s.settings.montage,
@@ -379,7 +427,7 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
             language: s.settings.language.clone(),
             microphone: s.settings.microphone,
             ollama_model,
-            remote_ai: providers::remote_for_job(&s.settings, Some(&profile)),
+            remote_ai: s.settings.remote_ai(Some(&profile)),
             whisper_model: s.settings.whisper_model.clone(),
             keep_temp: false,
         };

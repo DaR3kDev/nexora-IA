@@ -88,17 +88,43 @@ Las herramientas se buscan en: la variable `NEXORA_<NOMBRE>` (p. ej. `NEXORA_WHI
 carpeta `bin/` junto al ejecutable, `<datos>/bin`, el `PATH` y las carpetas donde instalan
 `winget` y Homebrew (para encontrar lo recién instalado sin reiniciar la app).
 
+## Instalar Nexora
+
+En cada versión publicada hay un instalador por sistema:
+
+| Sistema | Archivo | Cómo |
+|---|---|---|
+| Windows | `NexoraIA-instalador-windows-x86_64.exe` | ábrelo; no pide permisos de administrador |
+| macOS (Apple Silicon) | `NexoraIA-instalador-macos-aarch64.dmg` | arrastra la app a **Aplicaciones** |
+| Linux | `NexoraIA-instalador-linux-x86_64.tar.gz` | descomprime y ejecuta `sh instalar.sh` (`--quitar` para quitarla) |
+
+Todavía no llevan un certificado de pago, así que Windows y macOS avisan la primera vez que se abren. También se puede
+usar el ejecutable suelto. Los instaladores se arman con lo que hay en `packaging/`.
+
 ## Actualizar Nexora
 
 Al abrir, Nexora busca una versión nueva en las releases de GitHub del proyecto. Si la hay,
 aparece un aviso en la barra lateral y en **Equipo y modelos → Nexora** con el botón
-**Actualizar ahora**: descarga la aplicación completa, comprueba su suma SHA-256, reemplaza el
+**Actualizar ahora**: descarga la aplicación completa, comprueba su suma SHA-256 y su firma, reemplaza el
 ejecutable y se reinicia. Si algo falla se conserva la versión actual. Ajustes, modelos y
 tokens no se tocan.
 
-Para publicar una versión: sube `version` en `Cargo.toml`, pasa `developer` a `main`, crea la etiqueta
-`nexora-vX.Y.Z` con ese mismo número y súbela. `release.yml` repite las pruebas, compila Windows, macOS y Linux y
-adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
+Para publicar una versión:
+
+1. En una rama, sube `version` en `Cargo.toml` y en `ui/Cargo.toml` (el CI exige que coincidan), pon
+   ese número en `CHANGELOG.md` a lo que estaba «Sin publicar» y llévala a `developer`.
+2. Pasa `developer` a `main` con un pull request.
+3. En `main`, crea la etiqueta `nexora-vX.Y.Z` con ese mismo número y súbela.
+4. Cuando esté publicada, firma con `git firmar X.Y.Z` y arrastra los tres archivos `.sig` a la versión en GitHub.
+   Hasta entonces la app no la ofrece como actualización.
+
+La firma usa una clave que solo está en el equipo de quien publica (`~/.nexora-firma/clave.pem`), así que entrar en la
+cuenta de GitHub no basta para colar otro programa. Guarda una copia en otro sitio: si se pierde, las apps ya
+instaladas no aceptarán más actualizaciones. En un equipo nuevo, copia la clave y activa la orden con
+`git config alias.firmar '!sh packaging/firmar.sh'`.
+
+`release.yml` comprueba que la etiqueta coincida y salga de `main`, repite las pruebas, compila Windows, macOS y Linux y
+adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release, con lo que dice `CHANGELOG.md` de esa versión. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
 ## Asistente automático (Strands Agents)
@@ -319,6 +345,9 @@ Tomada de LongshotLauncher: un paquete binario en la raíz con un módulo por
 funcionalidad, y la interfaz en un crate aparte (`ui/`) para que cambiar la lógica no
 recompile las vistas.
 
+La lógica va por capas, de la base a la ventana: `infra → system → ai → video → social → app`. Cada una usa
+solo las anteriores, y `tests/architecture.rs` falla si alguna se salta el orden.
+
 ```
 .
 ├── Cargo.toml            # workspace (miembro: ui) + paquete nexora-ia (bin NexoraIA)
@@ -326,26 +355,32 @@ recompile las vistas.
 ├── AGENTS.md             # reglas de estructura del proyecto
 ├── build.rs              # Windows: información de versión en el .exe
 ├── tests/process.rs      # el trabajo completo, con FFmpeg de verdad y la IA simulada
+├── tests/architecture.rs # vigila que cada área use solo las de su base
 ├── ui/                   # crate nexora-ui: SOLO vistas gpui y estado de vista
 │   └── src/
 │       ├── lib.rs        # lo que usa la lógica: run(), Bindings, Ui, estado
 │       ├── state.rs (+ state/)  # AppState y Action; en state/, el estado de cada página
 │       ├── pages/        # una por pestaña
-│       │   ├── studio.rs (+ studio/{review,work}.rs)  # Crear clips: elegir momentos y progreso
-│       │   ├── history.rs, editor.rs, skills.rs, kick.rs, social.rs, setup.rs, assistant.rs
+│       │   ├── studio.rs (+ studio/{videos,formats,review,work,results}.rs)  # Crear clips
+│       │   ├── editor.rs (+ editor/{preview,texts}.rs), kick.rs (+ kick/{stretch,followed}.rs)
+│       │   ├── history.rs, skills.rs, social.rs, setup.rs, assistant.rs
 │       │   ├── providers.rs (+ providers/usage.rs)    # IA y su uso
 │       │   └── onboarding.rs                          # guía de la primera vez
-│       ├── shell/        # ventana, barra lateral, cabecera, paneles y avisos
+│       ├── shell/        # ventana, puente con la lógica, atajos, barra lateral, cabecera, paneles y avisos
 │       └── parts/        # piezas compartidas: controles, textos, iconos, tema, cámara, deshacer…
 └── src/
-    ├── main.rs                 # argumentos, ventana o modo consola, llamada a cada bind
+    ├── main.rs                 # ventana o modo consola, llamada a cada bind
     ├── app/                    # unión entre la ventana y la lógica
     │   ├── session.rs          # estado compartido UI ↔ hilos (Arc<Mutex>, guard())
-    │   ├── cli.rs              # --hardware, --prepare, --process
+    │   ├── settings.rs         # ajustes del usuario (settings.json)
+    │   ├── installer.rs        # instala lo que falta
+    │   ├── cli.rs              # argumentos: --hardware, --prepare, --process
     │   ├── notice.rs, fonts.rs, window.rs, updater.rs
     │   └── pages/              # el bind de cada página
     │       ├── studio.rs (+ studio/{review,samples}.rs)  # Crear clips
     │       ├── kick.rs (+ kick/{watch,profile}.rs)       # Kick, vigilancia y fotos de los canales
+    │       ├── providers.rs (+ providers/usage.rs)      # IA elegida y gasto
+    │       ├── assistant.rs (+ assistant/{tools,tests}.rs)  # agente Strands
     │       ├── library.rs      # catálogo de Ollama: versiones y descarga
     │       └── history.rs, editor.rs, skills.rs, social.rs, setup.rs, onboarding.rs
     ├── ai/                     # todo lo de IA
@@ -353,8 +388,7 @@ recompile las vistas.
     │   ├── llm.rs (+ llm/)     # Ollama: preguntas, respuestas guardadas, descargas y catálogo
     │   ├── moments.rs (+ moments/{rating,speech,taste}.rs)  # momentos: notas, frases y gustos
     │   ├── skills.rs (+ skills/github.rs)  # guías para la IA y descarga de GitHub
-    │   ├── providers.rs (+ providers/{catalog,models,usage}.rs)  # IAs, precios y gasto
-    │   └── assistant.rs (+ assistant/{tools,tests}.rs)  # agente Strands
+    │   └── providers.rs (+ providers/{catalog,models,usage}.rs)  # IAs, precios y gasto
     ├── video/                  # edición
     │   ├── media.rs (+ media/encoder.rs)  # FFmpeg/FFprobe, codificador por hardware
     │   ├── clip/               # un clip: editor (cortes y formatos), compose (filtros), player,
@@ -366,9 +400,8 @@ recompile las vistas.
     ├── social/                 # redes: oauth, cuentas, youtube, tiktok, instagram, x
     ├── system/                 # el equipo
     │   ├── hardware.rs (+ hardware/windows.rs, linux.rs, macos.rs)
-    │   ├── installer.rs        # instala lo que falta
     │   └── profile.rs          # perfil adaptativo por gama
-    └── infra/                  # utilidades de base: ajustes, registro, archivos, descargas,
+    └── infra/                  # utilidades de base: carpeta de datos, registro, archivos, descargas,
                                 # procesos, espacio, avisos del sistema y tokens
 ```
 
@@ -385,7 +418,28 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
 
-Se trabaja en `developer`. Cada cambio en `developer` o `main`, y cada pull request, pasa por
+### Ramas
+
+`rama → developer → main`, siempre con pull request. A `main` solo llega `developer` (o `hotfix/…` en una
+urgencia). Una vez por equipo, activa la comprobación que se hace antes de subir: impide subir directo a `main` o
+`developer`, y pasa formato, clippy y pruebas si cambió el código.
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Para que GitHub también lo exija: **Settings → Rules → Rulesets → New ruleset → Import a ruleset** y elige
+`.github/rulesets/ramas.json`.
+
+Dependabot (`.github/dependabot.yml`) busca versiones nuevas y abre pull requests hacia `developer`: cada lunes
+las de Cargo (las pequeñas juntas; las mayores y gpui, aparte) y cada mes las de GitHub Actions y Rust. No une nada solo.
+
+Cada cambio en `developer` o `main`, y cada pull request, pasa por
 `.github/workflows/ci.yml`: formato, clippy y pruebas en los tres sistemas. Al subir a esas ramas deja
 también los ejecutables para probar en **Actions → la ejecución → Artifacts** (14 días). `tests/process.rs`
 ejecuta el trabajo completo; necesita FFmpeg y, si no está, se omite.
+
+## Licencia
+
+[MIT](LICENSE): cualquiera puede usar, copiar, cambiar y vender el código, siempre que conserve el aviso de autoría.
+FFmpeg, whisper.cpp, Ollama y los modelos tienen cada uno su propia licencia.

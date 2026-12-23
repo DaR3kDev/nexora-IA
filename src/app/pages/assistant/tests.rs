@@ -1,9 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
 use nexora_ui::Ui;
 
-use super::tools::{resolve_folder, user_home};
+use super::tools::{AppTools, resolve_folder, user_home};
 use super::{build_agent, chat, tool_label};
 use crate::ai::providers::{self, ProviderKind, Resolved};
 use crate::app::session::{Shared, UiMutexExt};
@@ -113,14 +114,110 @@ fn labels_for_every_tool() {
     }
 }
 
+fn app() -> (AppTools, Shared) {
+    let session: Shared = Default::default();
+    let tools = AppTools {
+        session: session.clone(),
+        ui: Ui::detached().0,
+    };
+    (tools, session)
+}
+
+#[test]
+fn the_assistant_changes_only_what_it_was_asked() {
+    let (app, session) = app();
+    let rt = providers::runtime().unwrap();
+    let before = session.guard().settings.clone();
+    let configure = |layout: Option<&str>, camera, quality: Option<&str>, secs| {
+        rt.block_on(app.configurar_edicion(
+            layout.map(String::from),
+            camera,
+            quality.map(String::from),
+            secs,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+    };
+    let said = configure(Some("TikTok"), Some(3), None, Some(40)).unwrap();
+    assert!(said.contains("formato vertical"), "{said}");
+    let now = session.guard().settings.clone();
+    assert_eq!(
+        (now.layout, now.camera_preset, now.max_clip_secs),
+        (2, 2, 30)
+    );
+    assert_eq!((now.quality, now.montage), (before.quality, before.montage));
+
+    // What it does not understand changes nothing, not even the rest.
+    assert!(configure(Some("original"), None, Some("8k"), None).is_err());
+    assert_eq!(session.guard().settings.layout, 2);
+    // The user's drawn camera is not one of its corners.
+    configure(None, Some(9), None, None).unwrap();
+    assert_eq!(session.guard().settings.camera_preset, 2);
+}
+
+#[test]
+fn the_assistant_finds_adds_and_removes_videos() {
+    let (app, session) = app();
+    let rt = providers::runtime().unwrap();
+    let dir = std::env::temp_dir().join(format!("nexora-tools-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("dentro")).unwrap();
+    for file in ["a.mp4", "notas.txt", "dentro/b.mkv"] {
+        std::fs::write(dir.join(file), b"x").unwrap();
+    }
+    let folder = dir.display().to_string();
+    let found = rt.block_on(app.buscar_videos(folder.clone())).unwrap();
+    assert!(
+        found.starts_with("2 video(s)") && !found.contains("notas.txt"),
+        "{found}"
+    );
+
+    let missing = dir.join("no.mp4").display().to_string();
+    let said = rt
+        .block_on(app.agregar_videos(vec![folder, missing]))
+        .unwrap();
+    assert!(
+        said.contains("Añadidos 2") && said.contains("No existen"),
+        "{said}"
+    );
+
+    session.guard().running = true;
+    assert!(rt.block_on(app.quitar_videos()).is_err());
+    session.guard().running = false;
+    rt.block_on(app.quitar_videos()).unwrap();
+    assert!(session.guard().videos.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_assistant_cannot_publish() {
+    let names: Vec<String> = Arc::new(app().0)
+        .tools()
+        .into_iter()
+        .flat_map(|t| t.into_tools())
+        .map(|t| t.name().to_string())
+        .collect();
+    assert!(names.contains(&"generar_clips".to_string()));
+    for name in names {
+        for word in ["publi", "subir", "compart", "red_"] {
+            assert!(!name.contains(word), "{name}");
+        }
+    }
+}
+
 /// A conversation with the local AI and the data of `NEXORA_HOME`:
 /// `cargo test talks_with_the_local_ai -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs Ollama and its model"]
 fn talks_with_the_local_ai() {
-    let settings = crate::infra::home::load_settings();
-    let profile = crate::system::profile::Profile::for_this(&crate::system::hardware::detect());
-    let mut resolved = providers::resolve(ProviderKind::Ollama, &settings, Some(&profile));
+    let settings = crate::app::settings::load();
+    let profile = crate::system::profile::Profile::with(
+        &crate::system::hardware::detect(),
+        crate::ai::whisper::vulkan::usable(),
+    );
+    let mut resolved = settings.provider(ProviderKind::Ollama, Some(&profile));
     if std::env::var_os("NEXORA_SMALL").is_some() {
         resolved.context = 0;
     }

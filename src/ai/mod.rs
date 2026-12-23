@@ -1,7 +1,6 @@
-//! Everything AI: transcription (Whisper), the LLM that picks moments, the skills that guide it, the providers the
-//! user can choose, and the assistant.
+//! Everything AI: transcription (Whisper), the LLM that picks moments, the skills that guide it, and the providers the
+//! user can choose. Nothing here knows the window or the settings.
 
-pub mod assistant;
 pub mod llm;
 pub mod moments;
 pub mod providers;

@@ -355,6 +355,40 @@ fn permission_comes_back_from_the_browser() {
 }
 
 #[test]
+fn a_permission_that_is_not_enough_is_refused() {
+    let keys = Keys {
+        id: "app".into(),
+        secret: "clave".into(),
+    };
+    let requests = server(|_| (200, "", r#"{"access_token":"a","scope":"tweet.read"}"#));
+    let error = oauth::exchange(Network::X, &keys, "c", "v").unwrap_err();
+    assert!(error.to_string().contains("Falta el permiso"), "{error}");
+    assert!(
+        requests
+            .recv()
+            .unwrap()
+            .text()
+            .contains("client_secret=clave")
+    );
+
+    // TikTok says no with a 200.
+    server(|_| {
+        (
+            200,
+            "",
+            r#"{"error":"invalid_grant","error_description":"caducado"}"#,
+        )
+    });
+    let error = oauth::refresh(Network::TikTok, &keys, "r").unwrap_err();
+    assert!(format!("{error:#}").contains("caducado"), "{error:#}");
+
+    // Without a new one to renew it, the old one stays.
+    server(|_| (200, "", r#"{"access_token":"b"}"#));
+    let tokens = oauth::refresh(Network::YouTube, &keys, "r").unwrap();
+    assert_eq!((tokens.access.as_str(), tokens.refresh), ("b", None));
+}
+
+#[test]
 fn each_network_wants_its_own_challenge() {
     // Example of RFC 7636.
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";

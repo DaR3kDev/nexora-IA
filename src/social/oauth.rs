@@ -291,3 +291,67 @@ pub fn get(address: &str, access: &str) -> Result<Value> {
             .call(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `code` says when the browser asks for `target`, and the page it shows.
+    fn visit(target: &'static str) -> (Result<String>, String) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let browser = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "GET {target} HTTP/1.1\r\n\r\n").unwrap();
+            let mut page = String::new();
+            stream.read_to_string(&mut page).unwrap();
+            page
+        });
+        let code = code(&listener, "mio", &AtomicBool::new(false));
+        (code, browser.join().unwrap())
+    }
+
+    #[test]
+    fn a_refusal_is_explained() {
+        let (code, page) = visit("/callback/?state=mio&error=access_denied");
+        assert!(code.unwrap_err().to_string().contains("access_denied"));
+        assert!(page.contains("No se dio el permiso"));
+    }
+
+    #[test]
+    fn waiting_for_the_browser_can_be_cancelled() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let error = code(&listener, "mio", &AtomicBool::new(true)).unwrap_err();
+        assert!(crate::infra::process::is_cancelled(&error));
+    }
+
+    #[test]
+    fn parameters_are_decoded_and_broken_ones_ignored() {
+        let read = |target| parameter(target, "code");
+        assert_eq!(
+            read("/callback/?a=1&code=x%2Fy+z").as_deref(),
+            Some("x/y z")
+        );
+        for broken in [
+            "/callback/",
+            "/callback/?state=1",
+            "/?code=%4",
+            "/?code=%FF",
+        ] {
+            assert_eq!(read(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn instagram_has_no_browser_permission() {
+        let keys = Keys {
+            id: "id".into(),
+            secret: String::new(),
+        };
+        assert!(authorize_url(Network::Instagram, &keys, "s", "v").is_err());
+        let google = authorize_url(Network::YouTube, &keys, "s", "v").unwrap();
+        assert!(google.contains("access_type=offline"), "{google}");
+        let tiktok = authorize_url(Network::TikTok, &keys, "s", "v").unwrap();
+        assert!(tiktok.contains("client_key=id"), "{tiktok}");
+    }
+}

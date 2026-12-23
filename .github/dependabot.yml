@@ -1,0 +1,54 @@
+# Avisa de versiones nuevas con un pull request; nunca las une solo. GitHub lee este archivo de
+# main, pero los cambios llegan a developer, donde el CI los prueba en los tres sistemas.
+# (Los arreglos de seguridad los abre GitHub siempre contra main.)
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: developer
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: America/Bogota
+    open-pull-requests-limit: 5
+    # Unos días de margen: una versión recién publicada puede traer fallos o retirarse.
+    cooldown:
+      default-days: 7
+      semver-major-days: 21
+    commit-message:
+      prefix: deps
+    groups:
+      # gpui y su plataforma tienen que ir siempre a la par.
+      gpui:
+        patterns: ["gpui*"]
+      # Lo pequeño junto; cada cambio de versión mayor, en su propio pull request.
+      menores:
+        patterns: ["*"]
+        exclude-patterns: ["gpui*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    target-branch: developer
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      acciones:
+        patterns: ["*"]
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    target-branch: developer
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: deps

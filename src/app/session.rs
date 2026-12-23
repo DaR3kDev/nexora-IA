@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::infra::home::Settings;
+use crate::app::settings::Settings;
 use crate::system::hardware::Hardware;
 use crate::system::profile::Profile;
 use crate::video::media::encoder::EncoderConfig;
