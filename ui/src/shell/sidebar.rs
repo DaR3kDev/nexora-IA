@@ -10,8 +10,9 @@ use crate::parts::download::{Download, Stage, download_brief};
 use crate::parts::icons::{icon, tooltip};
 use crate::parts::theme::{self, Tone};
 use crate::parts::widgets::{Reachable, badge, button, caption, cut_edge, dot, key_cap, mark};
+use crate::shell::keys::SHORTCUT;
 use crate::shell::page::HEAD;
-use crate::shell::window::{MainWindow, SHORTCUT, Tab};
+use crate::shell::window::{MainWindow, Tab};
 use crate::state::{Action, USAGE_NEAR as NEAR};
 
 impl MainWindow {

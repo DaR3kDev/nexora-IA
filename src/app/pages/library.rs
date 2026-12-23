@@ -8,12 +8,13 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use nexora_ui::{Action, Bindings, Download, FamilyItem, LibraryState, Toast, Ui};
 
+use crate::ai::Ollama;
 use crate::ai::llm::{library, pull};
-use crate::ai::providers::{self, ProviderKind};
-use crate::ai::{Ollama, assistant};
+use crate::ai::providers::ProviderKind;
 use crate::app::notice;
+use crate::app::pages::assistant;
 use crate::app::session::{Shared, UiMutexExt};
-use crate::infra::home;
+use crate::app::settings;
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, disk, notify};
 
@@ -162,14 +163,14 @@ pub fn bind(bindings: &mut Bindings, session: Shared) {
                                     .entry(ProviderKind::Ollama)
                                     .or_default();
                                 entry.model = id.clone();
-                                if let Err(e) = home::save_settings(&s.settings) {
+                                if let Err(e) = settings::save(&s.settings) {
                                     crate::infra::diagnostics::write(&format!(
                                         "no se pudieron guardar los ajustes: {e:#}"
                                     ));
                                 }
                             }
                             assistant::reset(&session);
-                            providers::refresh_models(&session, &ui);
+                            super::providers::refresh_models(&session, &ui);
                             notify::send("Modelo listo", &format!("{id} ya está en tu equipo."));
                             Toast::done(format!("{id} listo"))
                                 .text("Descargado y elegido para usarlo")
