@@ -3,12 +3,9 @@
 
 pub mod assistant;
 pub mod llm;
-pub mod models;
 pub mod moments;
 pub mod providers;
 pub mod skills;
-pub mod taste;
-pub mod usage;
 pub mod whisper;
 
 pub use llm::{Backend, FindRequest, Ollama, RateRequest, find_moments, rate_moments, rate_taste};

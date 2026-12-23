@@ -14,7 +14,7 @@ use crate::ai::{self, Backend, FindRequest};
 use crate::infra::home;
 use crate::infra::process::check;
 use crate::system::profile::Profile;
-use crate::video::loudness::Track;
+use crate::video::audio::loudness::Track;
 
 pub struct Analysis<'a> {
     pub backend: &'a Backend<'a>,

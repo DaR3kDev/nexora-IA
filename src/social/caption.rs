@@ -108,7 +108,7 @@ fn writes_with_the_local_ai() {
     let answer = complete(
         &ai,
         &prompt("Final del torneo", said, None),
-        crate::ai::usage::Area::Texts,
+        crate::ai::providers::usage::Area::Texts,
     )
     .unwrap();
     crate::ai::Ollama::new().unload(&ai.model);

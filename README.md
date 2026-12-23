@@ -96,8 +96,8 @@ aparece un aviso en la barra lateral y en **Equipo y modelos → Nexora** con el
 ejecutable y se reinicia. Si algo falla se conserva la versión actual. Ajustes, modelos y
 tokens no se tocan.
 
-Para publicar una versión: sube `version` en `Cargo.toml`, crea la etiqueta
-`nexora-vX.Y.Z` con ese mismo número y súbela; el workflow compila Windows, macOS y Linux y
+Para publicar una versión: sube `version` en `Cargo.toml`, pasa `developer` a `main`, crea la etiqueta
+`nexora-vX.Y.Z` con ese mismo número y súbela. `release.yml` repite las pruebas, compila Windows, macOS y Linux y
 adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
@@ -171,6 +171,8 @@ muestra otra vez). Después:
 - Arrastra videos o una carpeta a cualquier parte de la ventana (o pulsa «Agregar videos»).
 - «Forma del video» enseña tu primer video en cada formato, hecho con los mismos filtros que
   los clips, para elegir viéndolo.
+- En «Dividido», si tu cámara no está justo en una esquina, elige «Marcarla…» y arrastra sobre tu
+  video para señalarla. También se puede en «Editar video».
 - Los subtítulos siguen la voz palabra por palabra. En «Crear clips» y «Editar video» se elige un
   diseño (Viral, Caja, Impacto, Karaoke, Neón, Cine, Clásico) o se cambia la tipografía, los
   colores, el borde y el movimiento. «Usar la mía…» acepta archivos `.ttf`, `.otf` y `.ttc`. En la
@@ -217,7 +219,7 @@ cargo run --release -- --process a.mp4 b.mp4 --layout vertical --max-clip 60 --m
 ```
 
 Opciones de `--process`: `-o/--output`, `--layout original|horizontal|vertical|split`,
-`--camera 1-4`, `--quality auto|1080p|2k|4k`, `--max-clip`, `--clips mejores|todos|N`, `--montage`, `--subtitles`, `--skills`, `--niche`, `--language`, `--ollama-model`,
+`--camera 1-4` o `X,Y,ANCHO,ALTO` (en % del video), `--quality auto|1080p|2k|4k`, `--max-clip`, `--clips mejores|todos|N`, `--montage`, `--subtitles`, `--skills`, `--niche`, `--language`, `--ollama-model`,
 `--whisper-model`, `--software-encoder`, `--keep-temp`. Opción general: `--home CARPETA`.
 
 Datos (ajustes, modelos, registros): `%LOCALAPPDATA%\NexoraIA`,
@@ -243,6 +245,7 @@ música y un logo. «Guardar video» crea `…_editado.mp4` junto al clip, sin t
 
 - Cada clip guarda en `<datos>/edits` cómo se hizo, así que se edita desde el video original.
   Los clips anteriores a esta función se abren tal cual, sin sus textos.
+- «Deshacer» y «Rehacer» (`Ctrl+Z` y `Ctrl+Y`) recorren los cambios del clip; en un texto, lo escrito.
 - «Calidad» (también en «Crear clips») elige el tamaño del video final, hasta 4K. «Automática»
   usa el menor que conserva todo el detalle del original; uno mayor pesa más y no añade detalle.
   Instagram puede rechazar un vertical en 4K: para Reels, 1080p.
@@ -287,7 +290,7 @@ hasta 3 directos por canal. Los clips quedan en `Directos de Kick/<directo>/`.
 - Antes de descargar comprueba el espacio: por un momento hace falta el doble de lo que pesa.
 - Mientras trabaja, el equipo no se suspende. Solo se abre una ventana por carpeta de datos.
 - Habla directamente con Kick, sin páginas de descarga ni programas extra. Kick no documenta
-  esas direcciones: si las cambia, hay que actualizar `video/kick.rs`.
+  esas direcciones: si las cambia, hay que actualizar `src/video/kick.rs`.
 - No sirve para directos en curso ni solo para suscriptores.
 - Descarga solo directos tuyos o de quien te haya dado permiso.
 
@@ -322,73 +325,51 @@ recompile las vistas.
 ├── rust-toolchain.toml   # versión fija de Rust
 ├── AGENTS.md             # reglas de estructura del proyecto
 ├── build.rs              # Windows: información de versión en el .exe
+├── tests/process.rs      # el trabajo completo, con FFmpeg de verdad y la IA simulada
 ├── ui/                   # crate nexora-ui: SOLO vistas gpui y estado de vista
 │   └── src/
-│       ├── lib.rs        # run(), Bindings, Ui
-│       ├── window.rs     # ventana, pestañas, canal de actualizaciones entre hilos
-│       ├── state.rs      # AppState / Action (sin tipos gpui)
-│       ├── studio.rs     # pestaña Crear clips
-│       ├── history.rs    # pestaña Mis clips
-│       ├── review.rs     # elegir los momentos antes de cortar
-│       ├── editor.rs     # pestaña Editar video
-│       ├── skills.rs     # pestaña Skills
-│       ├── kick.rs       # pestaña Directos de Kick
-│       ├── social.rs     # pestaña Redes
-│       ├── setup.rs      # pestaña Equipo y modelos
-│       ├── assistant.rs  # pestaña Asistente (chat)
-│       ├── providers.rs  # pestaña IA (proveedores y tokens)
-│       ├── usage.rs      # pestaña IA → Uso (tokens, gasto y límite)
-│       ├── input.rs (+ input/area.rs)  # campos de texto (adaptado de gpui examples/input.rs, Apache-2.0)
-│       ├── page.rs       # cabecera de cada página: título, pestañas y acciones
-│       ├── widgets.rs    # botones, selectores, casillas, barra de progreso
-│       └── theme.rs
+│       ├── lib.rs        # lo que usa la lógica: run(), Bindings, Ui, estado
+│       ├── state.rs (+ state/)  # AppState y Action; en state/, el estado de cada página
+│       ├── pages/        # una por pestaña
+│       │   ├── studio.rs (+ studio/{review,work}.rs)  # Crear clips: elegir momentos y progreso
+│       │   ├── history.rs, editor.rs, skills.rs, kick.rs, social.rs, setup.rs, assistant.rs
+│       │   ├── providers.rs (+ providers/usage.rs)    # IA y su uso
+│       │   └── onboarding.rs                          # guía de la primera vez
+│       ├── shell/        # ventana, barra lateral, cabecera, paneles y avisos
+│       └── parts/        # piezas compartidas: controles, textos, iconos, tema, cámara, deshacer…
 └── src/
     ├── main.rs                 # argumentos, ventana o modo consola, llamada a cada bind
     ├── app/                    # unión entre la ventana y la lógica
     │   ├── session.rs          # estado compartido UI ↔ hilos (Arc<Mutex>, guard())
-    │   ├── studio.rs           # bind de Crear clips: videos, opciones, lanzar/cancelar (+ studio/review.rs: el trabajo espera a que se elijan los momentos)
-    │   ├── editor.rs           # bind de Editar video: abrir, vista previa, exportar
-    │   ├── skills.rs           # bind de Skills
-    │   ├── kick.rs (+ kick/{watch,profile}.rs)  # bind de Kick, vigilancia y fotos de los canales
-    │   ├── social.rs           # bind de Redes: vincular, escribir con IA, publicar
-    │   ├── library.rs          # bind del catálogo de Ollama: versiones y descarga
-    │   ├── setup.rs            # bind de Equipo: detección, herramientas, preparar modelos
-    │   └── cli.rs              # --hardware, --prepare, --process
+    │   ├── cli.rs              # --hardware, --prepare, --process
+    │   ├── notice.rs, fonts.rs, window.rs, updater.rs
+    │   └── pages/              # el bind de cada página
+    │       ├── studio.rs (+ studio/{review,samples}.rs)  # Crear clips
+    │       ├── kick.rs (+ kick/{watch,profile}.rs)       # Kick, vigilancia y fotos de los canales
+    │       ├── library.rs      # catálogo de Ollama: versiones y descarga
+    │       └── history.rs, editor.rs, skills.rs, social.rs, setup.rs, onboarding.rs
     ├── ai/                     # todo lo de IA
-    │   ├── whisper.rs          # transcripción con whisper.cpp
-    │   ├── models.rs           # catálogo y descarga de modelos Whisper
-    │   ├── llm.rs              # Ollama y búsqueda de momentos (local o proveedor)
-    │   ├── llm/library.rs      # lectura del catálogo de ollama.com
-    │   ├── moments.rs (+ moments/rating.rs: notas)  # prompt, extracción y normalización de momentos
+    │   ├── whisper.rs (+ whisper/{models,vulkan}.rs)  # transcripción, modelos y gráfica
+    │   ├── llm.rs (+ llm/)     # Ollama: preguntas, respuestas guardadas, descargas y catálogo
+    │   ├── moments.rs (+ moments/{rating,speech,taste}.rs)  # momentos: notas, frases y gustos
     │   ├── skills.rs (+ skills/github.rs)  # guías para la IA y descarga de GitHub
-    │   ├── providers.rs (+ providers/catalog.rs, models.rs: precios)  # IAs disponibles y modelos Strands
-    │   ├── usage.rs            # tokens y gasto de cada día
-    │   └── assistant.rs (+ assistant/tools.rs, tests.rs)  # agente Strands
+    │   ├── providers.rs (+ providers/{catalog,models,usage}.rs)  # IAs, precios y gasto
+    │   └── assistant.rs (+ assistant/{tools,tests}.rs)  # agente Strands
     ├── video/                  # edición
     │   ├── media.rs (+ media/encoder.rs)  # FFmpeg/FFprobe, codificador por hardware
-    │   ├── editor.rs           # cortes, formatos, split 50/50, montaje
-    │   ├── subtitles.rs        # subtítulos ASS
-    │   ├── compose.rs          # clip en edición: filtros de vista previa y exportación
-    │   ├── player.rs           # reproducción de la vista previa
-    │   ├── recipe.rs           # cómo se hizo cada clip
-    │   ├── history.rs          # historial de clips (historial.json)
-    │   ├── microphone.rs       # pista del micrófono, si se grabó aparte
-    │   ├── loudness.rs         # volumen del audio, para puntuar momentos
+    │   ├── clip/               # un clip: editor (cortes y formatos), compose (filtros), player,
+    │   │                       # recipe (cómo se hizo), history y quality
+    │   ├── audio/              # loudness (volumen) y microphone (pista del micrófono)
+    │   ├── subtitles.rs (+ subtitles/look.rs)  # subtítulos ASS y su estilo
     │   ├── kick.rs (+ kick/channel.rs)  # directos grabados y canales de Kick
-    │   └── pipeline.rs (+ pipeline/preflight, transcription, voices, analysis, editing, report)
+    │   └── pipeline.rs (+ pipeline/)    # preflight, transcription, voices, analysis, editing, report
     ├── social/                 # redes: oauth, cuentas, youtube, tiktok, instagram, x
     ├── system/                 # el equipo
     │   ├── hardware.rs (+ hardware/windows.rs, linux.rs, macos.rs)
+    │   ├── installer.rs        # instala lo que falta
     │   └── profile.rs          # perfil adaptativo por gama
-    └── infra/                  # utilidades de base
-        ├── home.rs             # carpeta de datos y ajustes JSON
-        ├── diagnostics.rs      # registro con rotación a 1 MiB
-        ├── fsx.rs              # escritura atómica, nombres de archivo seguros
-        ├── awake.rs            # el equipo no se duerme mientras trabaja
-        ├── disk.rs             # espacio libre antes de descargar
-        ├── instance.rs         # una sola ventana por carpeta de datos
-        ├── process.rs          # búsqueda y ejecución de herramientas (cancelable)
-        └── secrets.rs          # tokens en el almacén seguro del sistema
+    └── infra/                  # utilidades de base: ajustes, registro, archivos, descargas,
+                                # procesos, espacio, avisos del sistema y tokens
 ```
 
 Sin runtime async en la app: el trabajo pesado va en `std::thread` y vuelve a la interfaz con
@@ -403,3 +384,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
+
+Se trabaja en `developer`. Cada cambio en `developer` o `main`, y cada pull request, pasa por
+`.github/workflows/ci.yml`: formato, clippy y pruebas en los tres sistemas. Al subir a esas ramas deja
+también los ejecutables para probar en **Actions → la ejecución → Artifacts** (14 días). `tests/process.rs`
+ejecuta el trabajo completo; necesita FFmpeg y, si no está, se omite.

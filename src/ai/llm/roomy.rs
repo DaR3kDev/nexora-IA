@@ -35,7 +35,10 @@ impl Ollama {
     /// is what it already has or Ollama refuses.
     pub fn roomy(&self, model: &str, context: u32) -> String {
         // Without the model at home, Ollama would download it here.
-        if context <= USUAL || crate::ai::usage::runs_away(model) || !self.has_model(model) {
+        if context <= USUAL
+            || crate::ai::providers::usage::runs_away(model)
+            || !self.has_model(model)
+        {
             return model.into();
         }
         let name = name(model);

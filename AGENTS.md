@@ -5,20 +5,36 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 ## Estructura
 
 - El código de la aplicación va en `src/`; las vistas gpui, en `ui/` (crate `nexora-ui`).
-  `ui/` no conoce la lógica: solo dibuja `AppState` y emite `Action`.
-- `src/` solo tiene `main.rs` y carpetas por área: `app/` (sesión y un `bind` por
-  pestaña, modo consola), `ai/` (Whisper, LLM, proveedores, asistente), `video/` (FFmpeg,
-  cortes, pipeline), `social/` (publicar en redes), `system/` (hardware y perfil) e `infra/` (ajustes, registro,
-  archivos, procesos, tokens). Cada carpeta tiene un `mod.rs` que solo declara sus módulos.
-- Cada pestaña tiene un módulo con `bind(bindings, session, ui)` que registra sus acciones:
-  `app/studio`, `app/history` (Mis clips), `app/editor`, `app/skills`, `app/kick`, `app/social`, `app/setup`, `app/library` (catálogo de Ollama), `ai/assistant`, `ai/usage` y `ai/providers`. `main.rs` llama a cada `bind`.
+  `ui/` no conoce la lógica: solo dibuja `AppState` y emite `Action`. `tests/` tiene la prueba del
+  trabajo completo.
+- `src/` solo tiene `main.rs` y carpetas por área. Cada carpeta tiene un `mod.rs` que solo declara
+  sus módulos:
+  - `app/`: sesión, consola (`cli`), avisos (`notice`), tipografías, ventana y actualizador; en
+    `app/pages/`, un módulo por página: `studio` (Crear clips), `history` (Mis clips), `editor`,
+    `skills`, `kick`, `social`, `setup`, `library` (catálogo de Ollama) y `onboarding`.
+  - `ai/`: `whisper` (con sus modelos y Vulkan), `llm`, `moments` (con las notas y los gustos),
+    `providers` (con precios y uso), `skills` y `assistant`.
+  - `video/`: `media` (FFmpeg), `clip/` (corte, edición, reproductor, receta e historial),
+    `audio/` (volumen y micrófono), `subtitles`, `kick` y `pipeline` (el trabajo completo).
+  - `social/` (publicar en redes), `system/` (hardware y perfil) e `infra/` (ajustes, registro,
+    archivos, procesos, tokens).
+- Cada página tiene `bind(bindings, session, ui)`, que registra sus acciones; también
+  `ai/assistant`, `ai/providers`, `ai/providers/usage`, `app/window` y `app/updater`. `main.rs`
+  llama a cada `bind`.
 - Cuando un módulo crece, se divide en `modulo.rs` (API y `bind`) más la carpeta `modulo/`
   con sus partes (`ai/assistant/`, `ai/providers/`, `video/pipeline/`,
   `system/hardware/`…). Las pruebas largas van en `modulo/tests.rs`.
-- Código nuevo: va en la carpeta de su área, nunca suelto en `src/`.
-- En `ui/src/` hay un archivo por pestaña (`assistant.rs`, `studio.rs`, `history.rs`, `editor.rs`, `skills.rs`, `kick.rs`, `social.rs`, `providers.rs`,
-  `setup.rs`) y los compartidos: `state.rs` (modelo), `toast.rs` (avisos), `download.rs` (descargas), `picture.rs` (imágenes que llegan de la lógica), `review.rs` (elegir momentos antes de cortar), `work.rs` (progreso del trabajo: pasos, onda del video y registro), `text_look.rs` (estilo de los subtítulos), `markdown.rs` (texto con formato), `page.rs` (cabecera de cada página: título, pestañas y acciones), `layout.rs` (paneles y medidas), `widgets.rs`, `input.rs`, `theme.rs`,
-  `window.rs`.
+- Código nuevo: va en la carpeta de su área, nunca suelto en `src/` ni en `ui/src/`.
+- `ui/src/` solo tiene `lib.rs`, `state.rs` y tres carpetas:
+  - `pages/`: un archivo por página, con el mismo nombre que en `src/app/pages/`. `studio/` tiene
+    `review.rs` (elegir momentos antes de cortar) y `work.rs` (progreso: pasos, onda y registro);
+    `providers/`, `usage.rs`.
+  - `shell/`: lo que rodea a las páginas: `window.rs`, `sidebar.rs`, `page.rs` (cabecera: título,
+    pestañas y acciones), `layout.rs` (paneles y medidas) y `toast.rs` (avisos).
+  - `parts/`: piezas compartidas: `widgets.rs`, `input.rs`, `theme.rs`, `icons.rs`, `download.rs`
+    (descargas), `picture.rs` (imágenes que llegan de la lógica), `camera.rs` (marcar la cámara),
+    `text_look.rs` (estilo de los subtítulos), `markdown.rs` y `undo.rs` (deshacer).
+  - `state.rs` tiene `AppState` y `Action`; el estado de cada página va en `state/<página>.rs`.
 - Aspecto: cada página es una hoja con cabecera y paneles acoplados (`panes`), separados por una línea y sin
   tarjetas dentro de tarjetas: `pane`, `block` y `divided`. En una lista, lo elegido lleva la marca de corte
   naranja (`list_row`).
@@ -29,7 +45,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Mensajes: cómo terminó algo va en un aviso, `st.toast(Toast::done(..))` (`info`, `need`,
   `failed`), y los errores con `app/notice.rs`, que añade el botón que lo resuelve. En la
   página solo quedan el progreso y el siguiente paso (`status`).
-- Toda descarga usa `Download` (`ui/src/download.rs`): se le pasan los MB con `measure` y calcula
+- Toda descarga usa `Download` (`ui/src/parts/download.rs`): se le pasan los MB con `measure` y calcula
   porcentaje, velocidad y tiempo restante; se dibuja con `download_row`.
 - Errores con `anyhow`; escritura de archivos con `fsx::atomic_write`; registro con
   `diagnostics::write`.
@@ -39,6 +55,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Poca RAM: Whisper y la IA nunca cargados a la vez; nada de leer videos enteros en memoria.
 - Nada se publica en una red sin que el usuario pulse el botón; el asistente no tiene esa herramienta.
 - Tokens solo en el almacén seguro del sistema (`infra/secrets.rs`); nunca en ajustes ni registros.
+- Se trabaja en la rama `developer`; `main` recibe lo que ya está probado.
 - Antes de subir cambios: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`
   y `cargo test --workspace`.
 - No subir modelos, videos, claves ni la carpeta `target/`.

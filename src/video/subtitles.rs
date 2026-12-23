@@ -9,7 +9,7 @@ pub mod look;
 use nexora_ui::{Follow, TextBorder, TextLook};
 
 use crate::ai::whisper::Segment;
-use crate::video::editor::Layout;
+use crate::video::clip::editor::Layout;
 
 /// Size and position of the text for a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]

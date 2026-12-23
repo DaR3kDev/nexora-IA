@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use nexora_ui::Ui;
 use strands::{ToolError, tools};
 
-use crate::ai::{providers, taste};
+use crate::ai::moments::taste;
+use crate::ai::providers;
+use crate::app::pages::{setup, studio};
 use crate::app::session::{Shared, UiMutexExt};
-use crate::app::{setup, studio};
 use crate::infra::home;
-use crate::video::recipe;
+use crate::video::clip::recipe;
 
 /// The app, as seen by the agent.
 pub(super) struct AppTools {

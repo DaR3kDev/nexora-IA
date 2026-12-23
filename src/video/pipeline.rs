@@ -17,16 +17,16 @@ use nexora_ui::{LineKind, Spotted, TextLook};
 use serde::Serialize;
 
 use crate::ai::moments::rating::Keep;
+use crate::ai::moments::taste::{self, Example};
 use crate::ai::moments::{Durations, Moment};
 use crate::ai::skills::{self, Skill};
-use crate::ai::taste::{self, Example};
 use crate::ai::whisper::Segment;
 use crate::ai::{Backend, Ollama};
 use crate::infra::{disk, fsx, home};
 use crate::system::profile::Profile;
-use crate::video::editor::Layout;
+use crate::video::clip::editor::Layout;
+use crate::video::clip::quality::Quality;
 use crate::video::media::encoder::EncoderConfig;
-use crate::video::quality::Quality;
 
 mod analysis;
 mod cache;
