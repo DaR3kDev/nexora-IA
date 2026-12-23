@@ -61,7 +61,9 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Poca RAM: Whisper y la IA nunca cargados a la vez; nada de leer videos enteros en memoria.
 - Nada se publica en una red sin que el usuario pulse el botón; el asistente no tiene esa herramienta.
 - Tokens solo en el almacén seguro del sistema (`infra/secrets.rs`); nunca en ajustes ni registros.
-- Se trabaja en la rama `developer`; `main` recibe lo que ya está probado.
+- Ramas: `rama → developer → main`, siempre con pull request; nada se sube directo a `developer` ni a `main`.
+- La versión es la misma en `Cargo.toml` y `ui/Cargo.toml`. Dependabot propone las de las dependencias; una versión
+  mayor se une solo tras probar la app.
 - Antes de subir cambios: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`
   y `cargo test --workspace`.
 - No subir modelos, videos, claves ni la carpeta `target/`.
