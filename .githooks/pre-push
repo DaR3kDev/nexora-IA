@@ -1,0 +1,28 @@
+#!/bin/sh
+# Antes de subir: nada directo a main ni a developer, y solo lo que pasa las comprobaciones.
+# Se activa una vez por equipo: git config core.hooksPath .githooks
+none=0000000000000000000000000000000000000000
+check=
+while read -r _ local_sha remote_ref _; do
+    case "$remote_ref" in
+    refs/heads/main | refs/heads/developer)
+        echo "No se sube directo a ${remote_ref#refs/heads/}: sube tu rama y abre un pull request." >&2
+        exit 1
+        ;;
+    esac
+    # Borrar una rama no necesita pruebas.
+    [ "$local_sha" = "$none" ] && continue
+    base=$(git merge-base "$local_sha" origin/developer 2>/dev/null) || base=
+    if [ -z "$base" ] || ! git diff --quiet "$base" "$local_sha" -- '*.rs' '*.toml' Cargo.lock; then
+        check=1
+    fi
+done
+[ -z "$check" ] && exit 0
+
+echo "Comprobando antes de subir (formato, clippy y pruebas)…" >&2
+cargo fmt --all --check &&
+    cargo clippy --quiet --workspace --all-targets --locked -- -D warnings &&
+    cargo test --quiet --workspace --locked || {
+    echo "No se subió nada: corrige lo de arriba y vuelve a intentarlo." >&2
+    exit 1
+}
