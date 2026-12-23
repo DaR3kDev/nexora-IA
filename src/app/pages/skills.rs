@@ -6,14 +6,15 @@ use std::thread;
 use anyhow::{Context, Result, ensure};
 use nexora_ui::{Action, Bindings, RepositoryItem, SkillItem, SkillsState, Toast, Ui};
 
-use crate::ai::assistant;
 use crate::ai::moments::taste::{self, Example, Verdict};
 use crate::ai::providers::{self, ProviderKind};
 use crate::ai::skills::{self, Skill, github};
 use crate::app::notice;
+use crate::app::pages::assistant;
 use crate::app::session::{Shared, UiMutexExt};
+use crate::app::settings::{self, Settings};
 use crate::infra::diagnostics;
-use crate::infra::home::{self, Settings};
+use crate::infra::home;
 use crate::video::clip::recipe;
 
 const NEW_BODY: &str = "## 1. Qué momentos buscar\n\n- \n\n## 2. Dónde empezar\n\n- \n\n\
@@ -27,7 +28,7 @@ pub fn active(settings: &Settings) -> Vec<Skill> {
 }
 
 fn save_settings(settings: &Settings) {
-    if let Err(e) = home::save_settings(settings) {
+    if let Err(e) = settings::save(settings) {
         diagnostics::write(&format!("no se pudieron guardar los ajustes: {e:#}"));
     }
 }
@@ -105,7 +106,7 @@ fn improve(session: &Shared, item: SkillItem, ui: &Ui) {
     let (ai, niche, running) = {
         let s = session.guard();
         (
-            providers::active(&s.settings, s.profile.as_ref()),
+            s.settings.active_ai(s.profile.as_ref()),
             s.settings.niche.clone(),
             s.running,
         )

@@ -319,6 +319,9 @@ Tomada de LongshotLauncher: un paquete binario en la raíz con un módulo por
 funcionalidad, y la interfaz en un crate aparte (`ui/`) para que cambiar la lógica no
 recompile las vistas.
 
+La lógica va por capas, de la base a la ventana: `infra → system → ai → video → social → app`. Cada una usa
+solo las anteriores, y `tests/architecture.rs` falla si alguna se salta el orden.
+
 ```
 .
 ├── Cargo.toml            # workspace (miembro: ui) + paquete nexora-ia (bin NexoraIA)
@@ -326,26 +329,32 @@ recompile las vistas.
 ├── AGENTS.md             # reglas de estructura del proyecto
 ├── build.rs              # Windows: información de versión en el .exe
 ├── tests/process.rs      # el trabajo completo, con FFmpeg de verdad y la IA simulada
+├── tests/architecture.rs # vigila que cada área use solo las de su base
 ├── ui/                   # crate nexora-ui: SOLO vistas gpui y estado de vista
 │   └── src/
 │       ├── lib.rs        # lo que usa la lógica: run(), Bindings, Ui, estado
 │       ├── state.rs (+ state/)  # AppState y Action; en state/, el estado de cada página
 │       ├── pages/        # una por pestaña
-│       │   ├── studio.rs (+ studio/{review,work}.rs)  # Crear clips: elegir momentos y progreso
-│       │   ├── history.rs, editor.rs, skills.rs, kick.rs, social.rs, setup.rs, assistant.rs
+│       │   ├── studio.rs (+ studio/{videos,formats,review,work,results}.rs)  # Crear clips
+│       │   ├── editor.rs (+ editor/{preview,texts}.rs), kick.rs (+ kick/{stretch,followed}.rs)
+│       │   ├── history.rs, skills.rs, social.rs, setup.rs, assistant.rs
 │       │   ├── providers.rs (+ providers/usage.rs)    # IA y su uso
 │       │   └── onboarding.rs                          # guía de la primera vez
-│       ├── shell/        # ventana, barra lateral, cabecera, paneles y avisos
+│       ├── shell/        # ventana, puente con la lógica, atajos, barra lateral, cabecera, paneles y avisos
 │       └── parts/        # piezas compartidas: controles, textos, iconos, tema, cámara, deshacer…
 └── src/
-    ├── main.rs                 # argumentos, ventana o modo consola, llamada a cada bind
+    ├── main.rs                 # ventana o modo consola, llamada a cada bind
     ├── app/                    # unión entre la ventana y la lógica
     │   ├── session.rs          # estado compartido UI ↔ hilos (Arc<Mutex>, guard())
-    │   ├── cli.rs              # --hardware, --prepare, --process
+    │   ├── settings.rs         # ajustes del usuario (settings.json)
+    │   ├── installer.rs        # instala lo que falta
+    │   ├── cli.rs              # argumentos: --hardware, --prepare, --process
     │   ├── notice.rs, fonts.rs, window.rs, updater.rs
     │   └── pages/              # el bind de cada página
     │       ├── studio.rs (+ studio/{review,samples}.rs)  # Crear clips
     │       ├── kick.rs (+ kick/{watch,profile}.rs)       # Kick, vigilancia y fotos de los canales
+    │       ├── providers.rs (+ providers/usage.rs)      # IA elegida y gasto
+    │       ├── assistant.rs (+ assistant/{tools,tests}.rs)  # agente Strands
     │       ├── library.rs      # catálogo de Ollama: versiones y descarga
     │       └── history.rs, editor.rs, skills.rs, social.rs, setup.rs, onboarding.rs
     ├── ai/                     # todo lo de IA
@@ -353,8 +362,7 @@ recompile las vistas.
     │   ├── llm.rs (+ llm/)     # Ollama: preguntas, respuestas guardadas, descargas y catálogo
     │   ├── moments.rs (+ moments/{rating,speech,taste}.rs)  # momentos: notas, frases y gustos
     │   ├── skills.rs (+ skills/github.rs)  # guías para la IA y descarga de GitHub
-    │   ├── providers.rs (+ providers/{catalog,models,usage}.rs)  # IAs, precios y gasto
-    │   └── assistant.rs (+ assistant/{tools,tests}.rs)  # agente Strands
+    │   └── providers.rs (+ providers/{catalog,models,usage}.rs)  # IAs, precios y gasto
     ├── video/                  # edición
     │   ├── media.rs (+ media/encoder.rs)  # FFmpeg/FFprobe, codificador por hardware
     │   ├── clip/               # un clip: editor (cortes y formatos), compose (filtros), player,
@@ -366,9 +374,8 @@ recompile las vistas.
     ├── social/                 # redes: oauth, cuentas, youtube, tiktok, instagram, x
     ├── system/                 # el equipo
     │   ├── hardware.rs (+ hardware/windows.rs, linux.rs, macos.rs)
-    │   ├── installer.rs        # instala lo que falta
     │   └── profile.rs          # perfil adaptativo por gama
-    └── infra/                  # utilidades de base: ajustes, registro, archivos, descargas,
+    └── infra/                  # utilidades de base: carpeta de datos, registro, archivos, descargas,
                                 # procesos, espacio, avisos del sistema y tokens
 ```
 

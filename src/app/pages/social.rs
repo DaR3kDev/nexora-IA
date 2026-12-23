@@ -11,8 +11,9 @@ use anyhow::{Context, Result, ensure};
 use nexora_ui::{Action, Bindings, NetworkItem, Place, PostResult, PostState, Toast, Ui};
 
 use crate::ai::providers::{self, ProviderKind};
-use crate::ai::{assistant, skills as guides};
+use crate::ai::skills as guides;
 use crate::app::notice;
+use crate::app::pages::assistant;
 use crate::app::pages::history;
 use crate::app::pages::skills;
 use crate::app::pages::studio::is_video;
@@ -138,7 +139,7 @@ fn write(session: &Shared, video: PathBuf, title: String, ui: &Ui) {
         let s = session.guard();
         let active = skills::active(&s.settings);
         (
-            providers::active(&s.settings, s.profile.as_ref()),
+            s.settings.active_ai(s.profile.as_ref()),
             guides::guide(&active, &s.settings.niche, GUIDE_CHARS),
             s.running,
         )

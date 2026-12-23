@@ -2,28 +2,29 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, ImageSource, IntoElement,
-    ObjectFit, ParentElement, PathPromptOptions, RenderImage, Styled, StyledImage, Window, canvas,
-    div, img, prelude::*, px, relative, rgb,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, IntoElement, ParentElement,
+    PathPromptOptions, RenderImage, Styled, Window, div, prelude::*, px, relative, rgb,
 };
 
 use crate::parts::camera::camera_picker;
-use crate::parts::icons::icon;
-use crate::parts::text_look::LookOf;
 use crate::parts::theme;
 use crate::parts::widgets::{
-    block, button, button_with_key, caption, checkbox, cut_marks, danger_button, divided, pane,
-    section, segmented, slider, small_button,
+    block, button, button_with_key, caption, cut_marks, danger_button, divided, section, segmented,
+    slider, small_button,
 };
+use crate::shell::keys::OPEN_KEY;
 use crate::shell::layout::Side;
-use crate::shell::window::{MainWindow, OPEN_KEY, Tab};
+use crate::shell::window::{MainWindow, Tab};
 use crate::state::{
-    Action, CAMERA_DRAWN, CAMERA_POSITIONS, CueItem, EditorState, LAYOUTS, PICTURE_PLACES,
-    PreviewFrame, QUALITIES, QUALITY_HINT, TEXT_POSITIONS, TEXT_SIZES,
+    Action, CAMERA_DRAWN, CAMERA_POSITIONS, EditorState, LAYOUTS, PICTURE_PLACES, PreviewFrame,
+    QUALITIES, QUALITY_HINT,
 };
+
+mod preview;
+mod texts;
 
 /// The loudest a volume bar goes.
 const MAX_VOLUME: f32 = 1.5;
@@ -152,71 +153,6 @@ impl MainWindow {
         }
     }
 
-    /// Index of the subtitle line being corrected.
-    fn selected_cue(&self) -> Option<usize> {
-        let editor = &self.state.editor;
-        self.cue_selected
-            .filter(|(version, i)| *version == editor.cues_version && *i < editor.cues.len())
-            .map(|(_, index)| index)
-    }
-
-    /// Text typed in the subtitle field goes straight to the selected line.
-    pub(crate) fn cue_typed(&mut self, text: String, cx: &mut Context<Self>) {
-        if let Some(index) = self.selected_cue()
-            && self.state.editor.cues[index].text != text
-        {
-            self.edit(cx, |e| {
-                e.cues[index].text = text;
-                e.cues_edited = true;
-                e.playing = false;
-            });
-        }
-    }
-
-    fn select_cue(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(cue) = self.state.editor.cues.get(index).cloned() else {
-            return;
-        };
-        self.cue_selected = Some((self.state.editor.cues_version, index));
-        self.cue_input
-            .update(cx, |input, cx| input.set_text(cue.text.clone(), cx));
-        self.edit(cx, |e| {
-            e.playing = false;
-            e.position = ((cue.start + cue.end) / 2.0 - e.start).clamp(0.0, e.length());
-        });
-    }
-
-    fn add_cue(&mut self, cx: &mut Context<Self>) {
-        let editor = &mut self.state.editor;
-        let before = editor.decided();
-        let last = (editor.end - 0.5).max(editor.start);
-        let start = (editor.start + editor.position).min(last);
-        let index = editor.cues.partition_point(|c| c.start <= start);
-        editor.cues.insert(
-            index,
-            CueItem {
-                start,
-                end: (start + 2.5).min(editor.end),
-                text: "Escribe aquí".into(),
-                words: Vec::new(),
-            },
-        );
-        editor.cues_edited = true;
-        editor.undo.pause();
-        editor.undo.changed(before, Instant::now());
-        self.select_cue(index, cx);
-    }
-
-    fn remove_cue(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.cue_selected = None;
-        self.edit(cx, |e| {
-            if index < e.cues.len() {
-                e.cues.remove(index);
-                e.cues_edited = true;
-            }
-        });
-    }
-
     /// Moves one end and shows the frame where the clip will begin or finish.
     fn trim(&mut self, is_start: bool, to: f64, cx: &mut Context<Self>) {
         self.edit(cx, |e| {
@@ -229,145 +165,6 @@ impl MainWindow {
                 e.position = e.length();
             }
         });
-    }
-
-    /// Puts the newest frame on screen and frees the one before it.
-    fn update_preview(&mut self, window: &mut Window) {
-        if let Some(image) = self.state.editor.frame.take().and_then(to_image)
-            && let Some(old) = self.preview.replace(image)
-        {
-            let _ = window.drop_image(old);
-        }
-    }
-
-    /// Asks for pictures as large as the place they fill, so they are never enlarged.
-    fn measure_preview(&mut self, area: (u32, u32), cx: &mut Context<Self>) {
-        if self.preview_area == area || area.0 < 2 || area.1 < 2 {
-            return;
-        }
-        self.preview_area = area;
-        cx.spawn(async move |this, cx| {
-            // While the window is being resized only the last size matters.
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let _ = this.update(cx, |this, _| {
-                if this.preview_area == area {
-                    this.dispatch(Action::EditorScreen(area.0, area.1));
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn preview_panel(&self, view: &Entity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let e = &self.state.editor;
-        let length = e.length();
-        let title = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(e.title.clone()),
-            )
-            .child(button(
-                "undo",
-                "Deshacer",
-                false,
-                e.undo.can_undo() && !e.loading,
-                cx.listener(|this, _, _, cx| this.step_edit(true, cx)),
-            ))
-            .child(button(
-                "redo",
-                "Rehacer",
-                false,
-                e.undo.can_redo() && !e.loading,
-                cx.listener(|this, _, _, cx| this.step_edit(false, cx)),
-            ))
-            .child(button(
-                "open-other",
-                "Abrir otro video",
-                false,
-                !e.loading && !e.exporting,
-                cx.listener(|this, _, _, cx| this.pick_file(Pick::Video, cx)),
-            ));
-        let measured = view.clone();
-        let screen = div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .rounded_lg()
-            .overflow_hidden()
-            .bg(rgb(0x000000))
-            .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        let pixels = |side: gpui::Pixels| {
-                            (f32::from(side) * window.scale_factor()).round() as u32
-                        };
-                        let area = (pixels(bounds.size.width), pixels(bounds.size.height));
-                        measured.update(cx, |this, cx| this.measure_preview(area, cx));
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-            .children(self.preview.clone().map(|image| {
-                img(ImageSource::Render(image))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-            }));
-        let share = if length > 0.0 {
-            (e.position / length) as f32
-        } else {
-            0.0
-        };
-        let seek = slider(
-            "seek",
-            share,
-            set(view, |e, share: f32| {
-                e.playing = false;
-                e.position = share as f64 * e.length();
-            }),
-        );
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(button(
-                "play",
-                if e.playing { "Pausa" } else { "Reproducir" },
-                false,
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.edit(cx, |e| {
-                        e.playing = !e.playing;
-                        if e.playing && e.position > e.length() - 0.2 {
-                            e.position = 0.0;
-                        }
-                    })
-                }),
-            ))
-            .child(div().text_sm().text_color(rgb(theme::MUTED)).child(format!(
-                "{} / {}",
-                clock(e.position),
-                clock(length)
-            )));
-        pane()
-            .child(title)
-            .child(screen)
-            .child(seek)
-            .child(controls)
-            .into_any_element()
     }
 
     /// One end of the clip: its time, small steps and "here".
@@ -410,123 +207,6 @@ impl MainWindow {
                 }),
             ))
             .into_any_element()
-    }
-
-    fn cue_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let e = &self.state.editor;
-        let selected = self.selected_cue();
-        let now = e.start + e.position;
-        div()
-            .id("cues")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .max_h(px(170.))
-            .overflow_y_scroll()
-            .children(
-                e.cues
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| (e.start..e.end).contains(&((c.start + c.end) / 2.0)))
-                    .map(|(i, cue)| {
-                        let spoken = (cue.start..cue.end).contains(&now);
-                        let (background, border) = if selected == Some(i) {
-                            (theme::RAISED, theme::ACCENT)
-                        } else {
-                            (theme::PANEL, theme::BORDER)
-                        };
-                        div()
-                            .id(ElementId::NamedInteger("cue".into(), i as u64))
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .cursor_pointer()
-                            .bg(rgb(background))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .hover(|s| s.bg(rgb(theme::HOVER)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.select_cue(i, cx)))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(44.))
-                                    .text_xs()
-                                    .text_color(rgb(if spoken {
-                                        theme::ACCENT
-                                    } else {
-                                        theme::FAINT
-                                    }))
-                                    .child(clock(cue.start - e.start)),
-                            )
-                            .child(div().flex_1().min_w_0().truncate().child(cue.text.clone()))
-                            .child(
-                                div()
-                                    .id(ElementId::NamedInteger("cue-remove".into(), i as u64))
-                                    .flex_shrink_0()
-                                    .p_0p5()
-                                    .rounded_sm()
-                                    .hover(|d| d.bg(rgb(theme::ERROR_SOFT)))
-                                    .child(icon("close").text_color(rgb(theme::MUTED)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_cue(i, cx)
-                                    })),
-                            )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn text_section(&self, view: &Entity<Self>, cx: &mut Context<Self>) -> gpui::Div {
-        let e = &self.state.editor;
-        let panel = section("Subtítulos y textos").child(checkbox(
-            "edit-subtitles",
-            "Mostrar en el video",
-            e.subtitles,
-            true,
-            set(view, |e, on| e.subtitles = on),
-        ));
-        if !e.subtitles {
-            return panel;
-        }
-        panel
-            .child(segmented(
-                "text-size",
-                &TEXT_SIZES,
-                e.text_size,
-                true,
-                set(view, |e, i| e.text_size = i),
-            ))
-            .child(segmented(
-                "text-position",
-                &TEXT_POSITIONS,
-                e.text_position,
-                true,
-                set(view, |e, i| e.text_position = i),
-            ))
-            .child(self.look_controls(LookOf::Editor, true, cx))
-            .child(if e.cues.is_empty() {
-                caption("Este video no tiene texto todavía. Agrega el que quieras.")
-                    .into_any_element()
-            } else {
-                self.cue_list(cx)
-            })
-            .when(self.selected_cue().is_some(), |d| {
-                d.child(caption("Corrige la línea elegida:"))
-                    .child(self.cue_input.clone())
-            })
-            .child(button(
-                "add-cue",
-                "Agregar texto en este punto",
-                false,
-                true,
-                cx.listener(|this, _, _, cx| this.add_cue(cx)),
-            ))
     }
 
     fn sound_section(&self, view: &Entity<Self>, cx: &mut Context<Self>) -> gpui::Div {

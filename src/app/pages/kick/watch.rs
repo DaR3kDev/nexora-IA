@@ -13,10 +13,10 @@ use anyhow::{Context, Result, bail};
 use nexora_ui::{Action, Bindings, Download, KICK_HOURS, KickStreamer, Toast, Ui};
 
 use super::{folder, megabytes, name, profile, work};
-use crate::ai::providers::usage::short;
+use crate::app::pages::providers::usage::short;
 use crate::app::pages::studio::{self, Background, Finish};
 use crate::app::session::{Shared, UiMutexExt};
-use crate::infra::home::{self, KickSettings, Streamer};
+use crate::app::settings::{self, KickSettings, Streamer};
 use crate::infra::process::{check, is_cancelled};
 use crate::infra::{awake, diagnostics, notify};
 use crate::video::kick::{self, Link, Recording};
@@ -44,7 +44,7 @@ fn fresh(streamer: &Streamer, list: Vec<Recording>) -> Vec<Recording> {
 fn change(session: &Shared, ui: &Ui, f: impl FnOnce(&mut KickSettings)) {
     let mut s = session.guard();
     f(&mut s.settings.kick);
-    if let Err(e) = home::save_settings(&s.settings) {
+    if let Err(e) = settings::save(&s.settings) {
         diagnostics::write(&format!("no se pudieron guardar los ajustes: {e:#}"));
     }
     show(&s.settings.kick, ui);
