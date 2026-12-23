@@ -121,7 +121,7 @@ fn detail(model: &Model) -> String {
 /// USD for these tokens; `None` when the price is not known.
 pub fn cost_of(kind: ProviderKind, model: &str, input: u64, output: u64) -> Option<f64> {
     let Some(name) = listed_as(kind) else {
-        let free = kind != ProviderKind::Custom && !crate::ai::usage::runs_away(model);
+        let free = kind != ProviderKind::Custom && !crate::ai::providers::usage::runs_away(model);
         return free.then_some(0.0);
     };
     with_known(|known| {
@@ -291,7 +291,7 @@ pub fn update_local() -> Option<&'static str> {
         .into_iter()
         .map(|(id, size)| {
             // They only look installed: they run on Ollama's servers.
-            let cloud = crate::ai::usage::runs_away(&id);
+            let cloud = crate::ai::providers::usage::runs_away(&id);
             ModelItem {
                 price: if cloud { Price::Paid } else { Price::Free },
                 detail: if cloud {

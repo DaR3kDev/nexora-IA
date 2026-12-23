@@ -18,7 +18,7 @@ use strands::Model;
 use strands::models::anthropic::AnthropicModel;
 use strands::models::openai::{OpenAIApi, OpenAIClientConfig, OpenAIModel};
 
-use crate::ai::usage::{self, Area, Tokens};
+use self::usage::{Area, Tokens};
 use crate::app::notice;
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::home::{self, Settings};
@@ -28,6 +28,7 @@ use crate::system::profile::Profile;
 
 mod catalog;
 mod models;
+pub mod usage;
 
 pub use catalog::{PRESETS, ProviderKind, preset};
 pub use models::cost_of;

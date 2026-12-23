@@ -11,6 +11,7 @@ use crate::ai::whisper::Segment;
 
 pub mod rating;
 pub mod speech;
+pub mod taste;
 
 pub use speech::{snap, windows};
 

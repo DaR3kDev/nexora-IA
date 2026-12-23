@@ -15,11 +15,13 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 
-use ai::{assistant, providers, usage};
-use app::session::Session;
-use app::{
-    cli, editor, kick, library, onboarding, setup, skills, social as networks, studio, updater,
+use ai::assistant;
+use ai::providers::{self, usage};
+use app::pages::{
+    self, editor, kick, library, onboarding, setup, skills, social as networks, studio,
 };
+use app::session::Session;
+use app::{cli, updater};
 use infra::{diagnostics, home, instance, notify};
 
 #[allow(clippy::large_enum_variant)] // built once at start-up
@@ -105,7 +107,7 @@ fn window() {
         app::window::bind(bindings, session.clone());
         onboarding::bind(bindings, session.clone());
         studio::bind(bindings, session.clone());
-        app::history::bind(bindings, session.clone());
+        pages::history::bind(bindings, session.clone());
         editor::bind(bindings, session.clone(), ui);
         providers::bind(bindings, session.clone(), ui);
         usage::bind(bindings, session.clone(), ui);

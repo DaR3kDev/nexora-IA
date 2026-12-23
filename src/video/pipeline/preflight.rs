@@ -6,9 +6,9 @@ use anyhow::{Result, bail};
 
 use super::{Emitter, Job};
 use crate::ai::Ollama;
-use crate::ai::models;
 use crate::ai::providers;
 use crate::ai::whisper::Whisper;
+use crate::ai::whisper::models;
 use crate::infra::diagnostics;
 use crate::infra::process::is_cancelled;
 use crate::system::hardware;

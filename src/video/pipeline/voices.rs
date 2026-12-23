@@ -11,7 +11,7 @@ use anyhow::Result;
 
 use crate::ai::whisper::{Segment, Whisper};
 use crate::infra::fsx::TempDir;
-use crate::video::loudness;
+use crate::video::audio::loudness;
 
 /// Seconds of each piece. Longer ones mix the streamer with the game.
 const PIECE: f64 = 5.0;

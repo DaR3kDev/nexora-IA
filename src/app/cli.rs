@@ -7,17 +7,17 @@ use anyhow::{Context, Result, bail, ensure};
 use nexora_ui::{LineKind, TextLook};
 
 use crate::ai::Ollama;
-use crate::ai::models;
 use crate::ai::moments::rating::Keep;
-use crate::app::setup;
+use crate::ai::whisper::models;
+use crate::app::pages::setup;
 use crate::infra::home;
 use crate::system::hardware;
 use crate::system::installer;
 use crate::system::profile::Profile;
-use crate::video::editor::{Camera, Layout, Rect};
+use crate::video::clip::editor::{Camera, Layout, Rect};
+use crate::video::clip::quality::Quality;
 use crate::video::media::encoder;
 use crate::video::pipeline::{self, Event, Job};
-use crate::video::quality::Quality;
 
 pub const HELP: &str = "\
 Nexora IA — editor de clips con IA local
@@ -219,13 +219,13 @@ pub fn parse_process(args: &[String]) -> Result<Command> {
         subtitles,
         look,
         skills: if use_skills {
-            crate::app::skills::active(&crate::infra::home::load_settings())
+            crate::app::pages::skills::active(&crate::infra::home::load_settings())
         } else {
             Vec::new()
         },
         niche,
         taste: if use_skills {
-            crate::ai::taste::load(&crate::infra::home::taste_file())
+            crate::ai::moments::taste::load(&crate::infra::home::taste_file())
         } else {
             Vec::new()
         },

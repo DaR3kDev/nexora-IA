@@ -17,10 +17,10 @@ use nexora_ui::{Action, Bindings, Role, Ui};
 use strands::{Agent, AgentStreamEvent, CancelHandle, CancelOptions};
 
 use crate::ai::Ollama;
+use crate::ai::moments::taste;
+use crate::ai::providers::usage::{self, Area, Tokens};
 use crate::ai::providers::{self, ProviderKind, Resolved};
 use crate::ai::skills;
-use crate::ai::taste;
-use crate::ai::usage::{self, Area, Tokens};
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::{diagnostics, home};
 
@@ -277,7 +277,7 @@ fn build_agent(r: &Resolved, session: &Shared, ui: &Ui) -> anyhow::Result<Agent>
     let (skill_chars, taste_chars) = room(r);
     let (guide, niche) = {
         let s = session.guard();
-        let active = crate::app::skills::active(&s.settings);
+        let active = crate::app::pages::skills::active(&s.settings);
         let niche = s.settings.niche.clone();
         (skills::guide(&active, &niche, skill_chars), niche)
     };
