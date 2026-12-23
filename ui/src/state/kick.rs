@@ -31,6 +31,8 @@ pub struct KickStreamer {
     pub channel: String,
     /// Day of the last stream seen, "19 dic".
     pub last: String,
+    /// It has a camera of its own.
+    pub camera: bool,
 }
 
 pub const KICK_QUALITIES: [&str; 3] = ["1080p", "720p", "480p"];

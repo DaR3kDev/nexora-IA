@@ -70,6 +70,10 @@ pub struct Streamer {
     pub channel: String,
     /// Start of the last stream that was dealt with; only later ones are new.
     pub last: String,
+    /// Where their camera is, if it is not the one of "Crear clips": the position in the
+    /// options and the drawn one.
+    #[serde(default)]
+    pub camera: Option<(usize, Rect)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -73,6 +73,8 @@ pub enum Action {
     ClearVideos,
     /// `None` = back to the default folder.
     SetOutput(Option<PathBuf>),
+    /// Look for the camera in the first video.
+    FindCamera,
     /// Layout, camera, duration or montage changed (already applied to the state).
     OptionsChanged,
     Start,
@@ -144,6 +146,8 @@ pub enum Action {
     KickCancel,
     KickFollow(String),
     KickUnfollow(String),
+    /// Keeps the camera of "Crear clips" for this channel, or forgets the kept one.
+    KickCamera(String),
     /// An option of the automatic clips changed (already applied to the state).
     KickAutoChanged,
     /// Look for new streams now.

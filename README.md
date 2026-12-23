@@ -88,22 +88,43 @@ Las herramientas se buscan en: la variable `NEXORA_<NOMBRE>` (p. ej. `NEXORA_WHI
 carpeta `bin/` junto al ejecutable, `<datos>/bin`, el `PATH` y las carpetas donde instalan
 `winget` y Homebrew (para encontrar lo recién instalado sin reiniciar la app).
 
+## Instalar Nexora
+
+En cada versión publicada hay un instalador por sistema:
+
+| Sistema | Archivo | Cómo |
+|---|---|---|
+| Windows | `NexoraIA-instalador-windows-x86_64.exe` | ábrelo; no pide permisos de administrador |
+| macOS (Apple Silicon) | `NexoraIA-instalador-macos-aarch64.dmg` | arrastra la app a **Aplicaciones** |
+| Linux | `NexoraIA-instalador-linux-x86_64.tar.gz` | descomprime y ejecuta `sh instalar.sh` (`--quitar` para quitarla) |
+
+Todavía no llevan un certificado de pago, así que Windows y macOS avisan la primera vez que se abren. También se puede
+usar el ejecutable suelto. Los instaladores se arman con lo que hay en `packaging/`.
+
 ## Actualizar Nexora
 
 Al abrir, Nexora busca una versión nueva en las releases de GitHub del proyecto. Si la hay,
 aparece un aviso en la barra lateral y en **Equipo y modelos → Nexora** con el botón
-**Actualizar ahora**: descarga la aplicación completa, comprueba su suma SHA-256, reemplaza el
+**Actualizar ahora**: descarga la aplicación completa, comprueba su suma SHA-256 y su firma, reemplaza el
 ejecutable y se reinicia. Si algo falla se conserva la versión actual. Ajustes, modelos y
 tokens no se tocan.
 
 Para publicar una versión:
 
-1. En una rama, sube `version` en `Cargo.toml` y en `ui/Cargo.toml` (el CI exige que coincidan) y llévala a `developer`.
+1. En una rama, sube `version` en `Cargo.toml` y en `ui/Cargo.toml` (el CI exige que coincidan), pon
+   ese número en `CHANGELOG.md` a lo que estaba «Sin publicar» y llévala a `developer`.
 2. Pasa `developer` a `main` con un pull request.
 3. En `main`, crea la etiqueta `nexora-vX.Y.Z` con ese mismo número y súbela.
+4. Cuando esté publicada, firma con `git firmar X.Y.Z` y arrastra los tres archivos `.sig` a la versión en GitHub.
+   Hasta entonces la app no la ofrece como actualización.
+
+La firma usa una clave que solo está en el equipo de quien publica (`~/.nexora-firma/clave.pem`), así que entrar en la
+cuenta de GitHub no basta para colar otro programa. Guarda una copia en otro sitio: si se pierde, las apps ya
+instaladas no aceptarán más actualizaciones. En un equipo nuevo, copia la clave y activa la orden con
+`git config alias.firmar '!sh packaging/firmar.sh'`.
 
 `release.yml` comprueba que la etiqueta coincida y salga de `main`, repite las pruebas, compila Windows, macOS y Linux y
-adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
+adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release, con lo que dice `CHANGELOG.md` de esa versión. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
 ## Asistente automático (Strands Agents)
@@ -417,3 +438,8 @@ Cada cambio en `developer` o `main`, y cada pull request, pasa por
 `.github/workflows/ci.yml`: formato, clippy y pruebas en los tres sistemas. Al subir a esas ramas deja
 también los ejecutables para probar en **Actions → la ejecución → Artifacts** (14 días). `tests/process.rs`
 ejecuta el trabajo completo; necesita FFmpeg y, si no está, se omite.
+
+## Licencia
+
+[MIT](LICENSE): cualquiera puede usar, copiar, cambiar y vender el código, siempre que conserve el aviso de autoría.
+FFmpeg, whisper.cpp, Ollama y los modelos tienen cada uno su propia licencia.

@@ -42,12 +42,15 @@ jobs:
     permissions:
       contents: write # crear la release
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       # Las tres a la vez: nadie ve una versión a la que le falta su sistema.
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --title "Nexora IA ${GITHUB_REF_NAME#nexora-v}" --generate-notes --verify-tag
+      - run: |
+          sh .github/notes.sh "${GITHUB_REF_NAME#nexora-v}" > notas.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Nexora IA ${GITHUB_REF_NAME#nexora-v}" --notes-file notas.md --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
