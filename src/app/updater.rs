@@ -25,7 +25,7 @@ use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::{diagnostics, download};
 
 /// GitHub repository with the releases ("owner/name"); `NEXORA_UPDATE_REPO` overrides it.
-const REPOSITORY: &str = "DaR3kDev/-ia-local";
+const REPOSITORY: &str = "DaR3kDev/nexora-IA";
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -90,6 +90,11 @@ pub fn check() -> Result<Option<Release>> {
         )?
         .body_mut()
         .read_json()?;
+    Ok(newest(&releases))
+}
+
+/// The first release of the list that this computer can install.
+fn newest(releases: &serde_json::Value) -> Option<Release> {
     let wanted = asset_name();
     let checksum = format!("{wanted}.sha256");
     for release in releases.as_array().into_iter().flatten() {
@@ -116,18 +121,18 @@ pub fn check() -> Result<Option<Release>> {
             .as_str()
             .unwrap_or_default()
             .chars()
-            .take(600)
+            .take(2000)
             .collect();
-        return Ok(Some(Release {
+        return Some(Release {
             version: parse_version(tag)
                 .map(|(a, b, c)| format!("{a}.{b}.{c}"))
                 .unwrap_or_else(|| tag.to_string()),
             notes,
             url,
             checksum_url: find(&checksum),
-        }));
+        });
     }
-    Ok(None)
+    None
 }
 
 fn sha256_of(path: &Path) -> Result<String> {
@@ -154,11 +159,15 @@ pub fn clean_previous() {
 
 /// Downloads, verifies and swaps the executable; returns the path to start.
 pub fn install(release: &Release, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    replace(exe, release, progress)
+}
+
+fn replace(exe: PathBuf, release: &Release, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
     let checksum_url = release
         .checksum_url
         .as_deref()
         .context("La versión publicada no incluye su suma de verificación (.sha256); no se instala por seguridad")?;
-    let exe = std::env::current_exe()?.canonicalize()?;
     let dir = exe.parent().context("Carpeta del programa desconocida")?;
     let new = dir.join(format!("NexoraIA.new{}", std::env::consts::EXE_SUFFIX));
     download::to_file(&release.url, &new, progress, None).context(
@@ -332,5 +341,88 @@ mod tests {
         let name = asset_name();
         assert!(name.starts_with("NexoraIA-"));
         assert!(name.contains(std::env::consts::ARCH));
+    }
+
+    fn published(tag: &str, address: &str) -> serde_json::Value {
+        let name = asset_name();
+        serde_json::json!({
+            "tag_name": tag, "draft": false, "prerelease": false, "body": "Novedades",
+            "assets": [
+                { "name": "NexoraIA-otro", "browser_download_url": "http://no" },
+                { "name": name, "browser_download_url": format!("{address}/app") },
+                { "name": format!("{name}.sha256"), "browser_download_url": format!("{address}/sum") },
+            ],
+        })
+    }
+
+    #[test]
+    fn only_a_newer_release_for_this_computer_is_offered() {
+        let mut draft = published("nexora-v99.0.0", "http://d");
+        draft["draft"] = true.into();
+        let mut other = published("nexora-v98.0.0", "http://o");
+        other["assets"].as_array_mut().unwrap().truncate(1);
+        let good = published("nexora-v97.1.0", "http://g");
+        let found = newest(&serde_json::json!([draft, other, good])).unwrap();
+        assert_eq!(
+            (found.version.as_str(), found.url.as_str()),
+            ("97.1.0", "http://g/app")
+        );
+        assert_eq!(found.checksum_url.as_deref(), Some("http://g/sum"));
+
+        let same = published(&format!("nexora-v{CURRENT}"), "http://s");
+        assert!(newest(&serde_json::json!([same])).is_none());
+        // What GitHub answers when it does not find the repository.
+        assert!(newest(&serde_json::json!({ "message": "Not Found" })).is_none());
+    }
+
+    /// Serves a release from this computer: `/app` and `/sum`.
+    fn server(app: &'static [u8], sum: String) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let body = if first.contains("/app") {
+                    app
+                } else {
+                    sum.as_bytes()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn the_program_is_replaced_only_by_what_was_published() {
+        let dir = std::env::temp_dir().join(format!("nexora-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(format!("NexoraIA{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&exe, b"vieja").unwrap();
+        let update = |sum: String| {
+            let address = server(b"nueva", sum);
+            let releases = serde_json::json!([published("nexora-v99.0.0", &address)]);
+            replace(exe.clone(), &newest(&releases).unwrap(), &|_, _| {})
+        };
+
+        let wrong = update(format!("{} otro", "0".repeat(64))).unwrap_err();
+        assert!(wrong.to_string().contains("no coincide"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"vieja");
+
+        // As `sha256sum` writes it.
+        let sum = format!("{:x}  {}\n", Sha256::digest(b"nueva"), asset_name());
+        assert_eq!(update(sum).unwrap(), exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"nueva");
+        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"vieja");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

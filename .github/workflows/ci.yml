@@ -37,7 +37,7 @@ jobs:
             developer | hotfix/* | dependabot/*) ;;
             *) echo "::error::Abre este pull request hacia developer, no hacia main"; exit 1 ;;
           esac
-      - name: La app y la interfaz llevan la misma versión
+      - name: Las versiones coinciden y están en el CHANGELOG
         run: |
           app=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           ui=$(grep -m1 '^version' ui/Cargo.toml | cut -d'"' -f2)
@@ -45,6 +45,7 @@ jobs:
             echo "::error::Cargo.toml dice $app y ui/Cargo.toml dice $ui"
             exit 1
           fi
+          sh .github/notes.sh "$app" > /dev/null
 
   format:
     name: Formato
