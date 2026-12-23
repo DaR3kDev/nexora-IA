@@ -98,12 +98,13 @@ tokens no se tocan.
 
 Para publicar una versión:
 
-1. En una rama, sube `version` en `Cargo.toml` y en `ui/Cargo.toml` (el CI exige que coincidan) y llévala a `developer`.
+1. En una rama, sube `version` en `Cargo.toml` y en `ui/Cargo.toml` (el CI exige que coincidan), pon
+   ese número en `CHANGELOG.md` a lo que estaba «Sin publicar» y llévala a `developer`.
 2. Pasa `developer` a `main` con un pull request.
 3. En `main`, crea la etiqueta `nexora-vX.Y.Z` con ese mismo número y súbela.
 
 `release.yml` comprueba que la etiqueta coincida y salga de `main`, repite las pruebas, compila Windows, macOS y Linux y
-adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release. El repositorio debe ser
+adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release, con lo que dice `CHANGELOG.md` de esa versión. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
 ## Asistente automático (Strands Agents)

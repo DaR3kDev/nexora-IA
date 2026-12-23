@@ -62,6 +62,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Nada se publica en una red sin que el usuario pulse el botón; el asistente no tiene esa herramienta.
 - Tokens solo en el almacén seguro del sistema (`infra/secrets.rs`); nunca en ajustes ni registros.
 - Ramas: `rama → developer → main`, siempre con pull request; nada se sube directo a `developer` ni a `main`.
+- Lo que note quien usa la app se cuenta en `CHANGELOG.md`, en «Sin publicar», con palabras sencillas.
 - La versión es la misma en `Cargo.toml` y `ui/Cargo.toml`. Dependabot propone las de las dependencias; una versión
   mayor se une solo tras probar la app.
 - Antes de subir cambios: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`
