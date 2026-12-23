@@ -438,3 +438,8 @@ Cada cambio en `developer` o `main`, y cada pull request, pasa por
 `.github/workflows/ci.yml`: formato, clippy y pruebas en los tres sistemas. Al subir a esas ramas deja
 también los ejecutables para probar en **Actions → la ejecución → Artifacts** (14 días). `tests/process.rs`
 ejecuta el trabajo completo; necesita FFmpeg y, si no está, se omite.
+
+## Licencia
+
+[MIT](LICENSE): cualquiera puede usar, copiar, cambiar y vender el código, siempre que conserve el aviso de autoría.
+FFmpeg, whisper.cpp, Ollama y los modelos tienen cada uno su propia licencia.
