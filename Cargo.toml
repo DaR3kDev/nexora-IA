@@ -15,6 +15,11 @@ publish = false
 name = "NexoraIA"
 path = "src/main.rs"
 
+# El trabajo completo con FFmpeg de verdad; el mismo programa hace de whisper.cpp.
+[[test]]
+name = "process"
+harness = false
+
 [dependencies]
 anyhow = "1"
 open = "5"

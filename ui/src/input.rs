@@ -3,6 +3,7 @@
 //! (emits [`Submitted`]), password masking, dark theme, platform shortcuts.
 
 use std::ops::Range;
+use std::time::Instant;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -13,6 +14,8 @@ use gpui::{
 };
 
 use crate::theme;
+use crate::undo::Undo;
+use crate::window::{Redo, Undo as UndoKey};
 use unicode_segmentation::*;
 
 mod area;
@@ -60,6 +63,7 @@ pub struct TextInput {
     area: Option<AreaLayout>,
     scroll: ScrollHandle,
     follow_cursor: bool,
+    undo: Undo<(SharedString, Range<usize>)>,
 }
 
 /// Emitted when the user presses Enter.
@@ -151,6 +155,7 @@ impl TextInput {
             area: None,
             scroll: ScrollHandle::new(),
             follow_cursor: false,
+            undo: Undo::default(),
         }
     }
 
@@ -176,7 +181,12 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.content = text.into();
+        let text = text.into();
+        if text != self.content {
+            // Another text: there is nothing of it to go back to.
+            self.undo = Undo::default();
+        }
+        self.content = text;
         // A long text is read from the top.
         let cursor = if self.multiline {
             0
@@ -380,6 +390,35 @@ impl TextInput {
         }
     }
 
+    /// Keeps what there is, right before changing it. Not a secret, nor each step of a
+    /// character that is still being composed.
+    fn remember(&mut self) {
+        if !self.masked && self.marked_range.is_none() {
+            let before = (self.content.clone(), self.selected_range.clone());
+            self.undo.changed(before, Instant::now());
+        }
+    }
+
+    /// With nothing to undo here, the key is for the page.
+    fn step(&mut self, back: bool, window: &Window, cx: &mut Context<Self>) {
+        let now = (self.content.clone(), self.selected_range.clone());
+        let found = if back {
+            self.undo.undo(now)
+        } else {
+            self.undo.redo(now)
+        };
+        let Some((content, selected)) = found else {
+            return cx.propagate();
+        };
+        self.content = content;
+        self.selected_range = selected;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.follow_cursor = true;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.follow_cursor = true;
@@ -487,6 +526,7 @@ impl TextInput {
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.undo = Undo::default();
         self.content = "".into();
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -573,6 +613,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.remember();
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -598,6 +639,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.remember();
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -897,6 +939,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(|this, _: &UndoKey, window, cx| this.step(true, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.step(false, window, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

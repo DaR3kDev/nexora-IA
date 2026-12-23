@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ai::whisper::Segment;
 use crate::infra::fsx;
+use crate::video::editor::Rect;
 use crate::video::subtitles::look::Look;
 
 const KEEP: usize = 300;
@@ -24,6 +25,9 @@ pub struct Recipe {
     pub end: f64,
     pub layout: usize,
     pub camera: usize,
+    /// The one drawn by the user, if it is not in a corner.
+    #[serde(default)]
+    pub camera_box: Rect,
     #[serde(default)]
     pub quality: usize,
     pub subtitles: bool,
@@ -149,6 +153,7 @@ mod tests {
             end: 130.0,
             layout: 2,
             camera: 1,
+            camera_box: Rect::default(),
             quality: 3,
             subtitles: true,
             look: Look::default(),

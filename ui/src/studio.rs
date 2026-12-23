@@ -5,13 +5,14 @@ use gpui::{
     Styled, Window, div, prelude::*, px, rgb, transparent_black,
 };
 
+use crate::camera::{CameraBox, camera_picker};
 use crate::download::download_row;
 use crate::history::thumb;
 use crate::icons::icon;
 use crate::layout::Side;
 use crate::state::{
-    Action, CAMERA_POSITIONS, CLIP_COUNTS, CLIP_REASONS, ClipResult, DURATIONS, LAYOUTS,
-    MICROPHONES, QUALITIES, QUALITY_HINT,
+    Action, CAMERA_DRAWN, CAMERA_POSITIONS, CLIP_COUNTS, CLIP_REASONS, ClipResult, DURATIONS,
+    LAYOUTS, MICROPHONES, QUALITIES, QUALITY_HINT,
 };
 use crate::text_look::LookOf;
 use crate::theme;
@@ -608,6 +609,16 @@ impl MainWindow {
                     ),
                 ))
             })
+            .when(s.layout_index == 3 && s.camera_index == CAMERA_DRAWN, |d| {
+                d.child(camera_picker(
+                    "camera-place",
+                    self.state.studio.samples.first(),
+                    s.camera_box,
+                    idle,
+                    &view,
+                    |this, place, cx| this.option_change(cx, |st| st.camera_box = place),
+                ))
+            })
             .child(checkbox(
                 "subtitles",
                 "Poner subtítulos con lo que se dice",
@@ -989,6 +1000,7 @@ pub(crate) struct StudioView {
     videos_len: usize,
     layout_index: usize,
     camera_index: usize,
+    camera_box: CameraBox,
     quality_index: usize,
     duration_index: usize,
     count_index: usize,
@@ -1012,6 +1024,7 @@ impl crate::state::StudioState {
             videos_len: self.videos.len(),
             layout_index: self.layout_index,
             camera_index: self.camera_index,
+            camera_box: self.camera_box,
             quality_index: self.quality_index,
             duration_index: self.duration_index,
             count_index: self.count_index,

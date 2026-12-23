@@ -132,6 +132,8 @@ pub struct Settings {
     /// 0 Original, 1 Horizontal, 2 Vertical (9:16), 3 Dividido.
     pub layout: usize,
     pub camera_preset: usize,
+    /// The camera drawn by the user, when the preset is the last one.
+    pub camera_box: crate::video::editor::Rect,
     /// 0 automatic, 1 1080p, 2 2K, 3 4K.
     pub quality: usize,
     pub max_clip_secs: u32,
@@ -214,6 +216,7 @@ impl Default for Settings {
             output_dir: None,
             layout: 0,
             camera_preset: 1,
+            camera_box: Default::default(),
             quality: 0,
             max_clip_secs: 90,
             clip_count: 0,
