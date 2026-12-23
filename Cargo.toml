@@ -9,6 +9,7 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 name = "nexora-ia"
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [[bin]]
