@@ -7,7 +7,6 @@ use nexora_ui::Ui;
 use strands::{ToolError, tools};
 
 use crate::ai::moments::taste;
-use crate::ai::providers;
 use crate::app::pages::{setup, studio};
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::home;
@@ -125,7 +124,7 @@ impl AppTools {
         ));
         out.push_str(&format!(
             "IA activa: {}\n",
-            providers::active(st, s.profile.as_ref()).label()
+            st.active_ai(s.profile.as_ref()).label()
         ));
         out.push_str(&format!(
             "Trabajo: {}\n",

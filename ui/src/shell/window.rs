@@ -4,12 +4,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::mpsc::unbounded;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, ExternalPaths, Focusable, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, QuitMode, Render, RenderImage, ScrollHandle,
-    SharedString, Styled, Subscription, TaskExt, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, px, rgb, size,
+    IntoElement, ParentElement, QuitMode, Render, RenderImage, ScrollHandle, SharedString, Styled,
+    Subscription, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb,
+    size,
 };
 use gpui_platform::application;
 
@@ -21,40 +21,8 @@ use crate::parts::widgets::marks;
 use crate::shell::layout::{CORNER, EDGE, MIN_WINDOW, Screen};
 use crate::state::{Action, AppState, WindowSize};
 
-pub type Update = Box<dyn FnOnce(&mut AppState) + Send>;
-type Handler = Box<dyn Fn(&Action, &AppState, &Ui) -> bool>;
-
-/// Thread-safe handle to change the view state from any thread (gpui's counterpart of
-/// Slint's `upgrade_in_event_loop`). Updates are applied in order on the UI thread.
-#[derive(Clone)]
-pub struct Ui {
-    tx: UnboundedSender<Update>,
-}
-
-impl Ui {
-    /// A handle whose updates go to the returned receiver instead of a window (tests, CLI).
-    pub fn detached() -> (Self, futures::channel::mpsc::UnboundedReceiver<Update>) {
-        let (tx, rx) = unbounded();
-        (Self { tx }, rx)
-    }
-
-    pub fn update(&self, f: impl FnOnce(&mut AppState) + Send + 'static) {
-        let _ = self.tx.unbounded_send(Box::new(f));
-    }
-}
-
-/// Action handlers registered by the feature modules' `bind` functions.
-#[derive(Default)]
-pub struct Bindings {
-    handlers: Vec<Handler>,
-}
-
-impl Bindings {
-    /// Registers a handler; it returns `true` when it handled the action.
-    pub fn on(&mut self, handler: impl Fn(&Action, &AppState, &Ui) -> bool + 'static) {
-        self.handlers.push(Box::new(handler));
-    }
-}
+use super::bridge::{Bindings, Ui, Update};
+use super::keys::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -247,77 +215,6 @@ pub struct MainWindow {
     bindings: Rc<Bindings>,
     ui: Ui,
     _subscriptions: Vec<Subscription>,
-}
-
-/// Ctrl+1 to Ctrl+9 (Cmd on a Mac) open the pages, in the order of the bar.
-#[derive(Clone, PartialEq, gpui::Action)]
-#[action(namespace = nexora, no_json)]
-struct GoTo(usize);
-
-pub(crate) const SHORTCUT: &str = if cfg!(target_os = "macos") {
-    "⌘ "
-} else {
-    "Ctrl "
-};
-pub(crate) const OPEN_KEY: &str = if cfg!(target_os = "macos") {
-    "⌘ O"
-} else {
-    "Ctrl O"
-};
-pub(crate) const GENERATE_KEY: &str = if cfg!(target_os = "macos") {
-    "⌘ Enter"
-} else {
-    "Ctrl Enter"
-};
-
-gpui::actions!(
-    nexora,
-    [
-        NextControl,
-        PreviousControl,
-        OpenVideos,
-        Generate,
-        CloseNotice,
-        Undo,
-        Redo
-    ]
-);
-
-/// Keys that work on any page.
-fn app_keys() -> [KeyBinding; 8] {
-    let (open, generate, undo, redo, again) = if cfg!(target_os = "macos") {
-        ("cmd-o", "cmd-enter", "cmd-z", "cmd-shift-z", "cmd-y")
-    } else {
-        ("ctrl-o", "ctrl-enter", "ctrl-z", "ctrl-shift-z", "ctrl-y")
-    };
-    [
-        KeyBinding::new("tab", NextControl, None),
-        KeyBinding::new("shift-tab", PreviousControl, None),
-        KeyBinding::new(open, OpenVideos, None),
-        KeyBinding::new(generate, Generate, None),
-        KeyBinding::new("escape", CloseNotice, None),
-        KeyBinding::new(undo, Undo, None),
-        KeyBinding::new(redo, Redo, None),
-        KeyBinding::new(again, Redo, None),
-    ]
-}
-
-fn page_keys() -> [KeyBinding; 9] {
-    let keys = if cfg!(target_os = "macos") {
-        [
-            "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
-        ]
-    } else {
-        [
-            "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
-            "ctrl-9",
-        ]
-    };
-    let mut page = 0;
-    keys.map(|key| {
-        page += 1;
-        KeyBinding::new(key, GoTo(page - 1), None)
-    })
 }
 
 /// The last size, or a comfortable one; never larger than the screen.

@@ -145,17 +145,13 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The one for this computer, with what is installed in it.
-    pub fn for_this(hw: &Hardware) -> Self {
-        Self::with(hw, crate::ai::whisper::vulkan::usable())
-    }
-
     #[cfg(test)]
     pub fn for_hardware(hw: &Hardware) -> Self {
         Self::with(hw, false)
     }
 
-    fn with(hw: &Hardware, vulkan: bool) -> Self {
+    /// `vulkan`: whisper.cpp can use the card through Ollama's Vulkan.
+    pub fn with(hw: &Hardware, vulkan: bool) -> Self {
         let ram_gb = hw.ram_total_gb();
         let gpu = hw.main_gpu().cloned();
         let dedicated = gpu.as_ref().filter(|g| !g.integrated);

@@ -98,7 +98,7 @@ fn reads_the_answer_of_the_ai() {
 #[ignore]
 fn writes_with_the_local_ai() {
     use crate::ai::providers::{ProviderKind, complete, resolve};
-    let mut ai = resolve(ProviderKind::Ollama, &Default::default(), None);
+    let mut ai = resolve(ProviderKind::Ollama, None, None, None);
     ai.model = crate::ai::Ollama::new()
         .installed_models()
         .unwrap()
