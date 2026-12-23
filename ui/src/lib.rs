@@ -17,5 +17,6 @@ pub use parts::input::{Submitted, TextInput, bind_keys};
 pub use parts::picture::Picture;
 pub use parts::text_look::{Follow, LookOf, TextBorder, TextLook};
 pub use parts::undo::Undo;
-pub use shell::window::{Bindings, MainWindow, Ui, Update, run};
+pub use shell::bridge::{Bindings, Ui, Update};
+pub use shell::window::{MainWindow, run};
 pub use state::*;

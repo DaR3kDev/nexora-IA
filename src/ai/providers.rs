@@ -7,11 +7,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use nexora_ui::{Action, Bindings, Place, ProviderItem, Toast, Ui};
 use serde::{Deserialize, Serialize};
 use strands::Agent;
 use strands::Model;
@@ -19,15 +17,12 @@ use strands::models::anthropic::AnthropicModel;
 use strands::models::openai::{OpenAIApi, OpenAIClientConfig, OpenAIModel};
 
 use self::usage::{Area, Tokens};
-use crate::app::notice;
-use crate::app::session::{Shared, UiMutexExt};
-use crate::infra::home::{self, Settings};
 use crate::infra::process::{Cancelled, check};
 use crate::infra::secrets;
 use crate::system::profile::Profile;
 
 mod catalog;
-mod models;
+pub mod models;
 pub mod usage;
 
 pub use catalog::{PRESETS, ProviderKind, preset};
@@ -68,15 +63,20 @@ pub fn token(kind: ProviderKind) -> Option<String> {
     })
 }
 
-pub fn resolve(kind: ProviderKind, settings: &Settings, profile: Option<&Profile>) -> Resolved {
+/// `saved` is what the user changed; `ollama_model`, the one chosen for Ollama.
+pub fn resolve(
+    kind: ProviderKind,
+    saved: Option<&ProviderSettings>,
+    ollama_model: Option<&str>,
+    profile: Option<&Profile>,
+) -> Resolved {
     let p = preset(kind);
-    let saved = settings.providers.get(&kind).cloned().unwrap_or_default();
+    let saved = saved.cloned().unwrap_or_default();
     let model = if !saved.model.trim().is_empty() {
         saved.model.trim().to_string()
     } else if kind == ProviderKind::Ollama {
-        settings
-            .ollama_model
-            .clone()
+        ollama_model
+            .map(str::to_string)
             .or_else(|| profile.map(|p| p.ollama_model.clone()))
             .unwrap_or_else(|| crate::system::profile::FALLBACK_OLLAMA_MODEL.into())
     } else {
@@ -97,10 +97,6 @@ pub fn resolve(kind: ProviderKind, settings: &Settings, profile: Option<&Profile
             _ => 0,
         },
     }
-}
-
-pub fn active(settings: &Settings, profile: Option<&Profile>) -> Resolved {
-    resolve(settings.active_provider, settings, profile)
 }
 
 /// Builds the Strands model for a provider.
@@ -218,12 +214,6 @@ pub fn complete_unless(
     })
 }
 
-/// The AI the clip job should use when it is not the local Ollama.
-pub fn remote_for_job(settings: &Settings, profile: Option<&Profile>) -> Option<Resolved> {
-    let r = active(settings, profile);
-    (r.kind != ProviderKind::Ollama).then_some(r)
-}
-
 /// Sends a tiny prompt and returns the reply.
 pub fn test(r: &Resolved) -> Result<String> {
     let model = build_model(r)?;
@@ -260,218 +250,6 @@ pub fn test(r: &Resolved) -> Result<String> {
     })
 }
 
-// ------------------------------------------------------------------ UI binding
-
-/// Shown in the list of providers.
-fn cost(kind: ProviderKind) -> &'static str {
-    match kind {
-        ProviderKind::Ollama | ProviderKind::LlamaCpp => "Gratis · en tu equipo",
-        ProviderKind::Gemini | ProviderKind::Groq => "De pago · con cuota gratis",
-        ProviderKind::OpenRouter => "Gratis y de pago",
-        ProviderKind::Custom => "Según el servicio",
-        _ => "De pago",
-    }
-}
-
-fn items(settings: &Settings, profile: Option<&Profile>) -> Vec<ProviderItem> {
-    PRESETS
-        .iter()
-        .map(|p| {
-            let saved = settings.providers.get(&p.kind).cloned().unwrap_or_default();
-            let fallback = resolve(
-                p.kind,
-                &Settings {
-                    providers: Default::default(),
-                    ..settings.clone()
-                },
-                profile,
-            );
-            ProviderItem {
-                id: p.id.into(),
-                name: p.name.into(),
-                description: p.description.into(),
-                local: p.local,
-                needs_key: p.needs_key,
-                key_hint: token(p.kind).map(|t| secrets::hint(&t)).unwrap_or_default(),
-                model: saved.model,
-                model_placeholder: fallback.model,
-                base_url: saved.base_url,
-                url_editable: p.kind == ProviderKind::Custom,
-                cost: cost(p.kind).into(),
-                free_quota: matches!(p.kind, ProviderKind::Gemini | ProviderKind::Groq),
-                models: Arc::new(models::list(p.kind)),
-                key_url: p.key_url.into(),
-            }
-        })
-        .collect()
-}
-
-/// Refreshes the IA page and the assistant header from the settings.
-pub fn refresh(session: &Shared, ui: &Ui) {
-    let (settings, profile) = {
-        let s = session.guard();
-        (s.settings.clone(), s.profile.clone())
-    };
-    let list = items(&settings, profile.as_ref());
-    let active_index = PRESETS
-        .iter()
-        .position(|p| p.kind == settings.active_provider)
-        .unwrap_or(0);
-    let label = active(&settings, profile.as_ref()).label();
-    let auto_help = settings.auto_help;
-    ui.update(move |st| {
-        st.providers.items = list;
-        st.providers.active = active_index;
-        st.providers.auto_help = auto_help;
-        st.assistant.provider_label = label;
-    });
-}
-
-/// Looks for the installed models and, once a day, for the prices.
-pub fn refresh_models(session: &Shared, ui: &Ui) {
-    let (session, ui) = (session.clone(), ui.clone());
-    thread::spawn(move || {
-        if let Some(url) = models::update_local() {
-            // LM Studio and llama-server use different ports: the one that is open wins.
-            let mut s = session.guard();
-            let entry = s
-                .settings
-                .providers
-                .entry(ProviderKind::LlamaCpp)
-                .or_default();
-            if entry.base_url != url {
-                entry.base_url = url.into();
-                drop(s);
-                save(&session);
-            }
-        }
-        refresh(&session, &ui);
-        let result = models::update_prices();
-        if let Err(e) = &result {
-            crate::infra::diagnostics::write(&format!("precios de los modelos: {e:#}"));
-        }
-        let offline = result.is_err();
-        refresh(&session, &ui);
-        ui.update(move |st| st.providers.prices_failed = offline);
-    });
-}
-
-fn save(session: &Shared) {
-    if let Err(e) = home::save_settings(&session.guard().settings) {
-        crate::infra::diagnostics::write(&format!("no se pudieron guardar los ajustes: {e:#}"));
-    }
-}
-
-pub fn bind(bindings: &mut Bindings, session: Shared, ui: &Ui) {
-    refresh(&session, ui);
-    refresh_models(&session, ui);
-    bindings.on(move |action, state, ui| {
-        let tell = |toast: Toast| ui.update(move |st| st.toast(toast));
-        match action {
-            Action::UseProvider(index) => {
-                let Some(p) = PRESETS.get(*index) else {
-                    return true;
-                };
-                session.guard().settings.active_provider = p.kind;
-                save(&session);
-                tell(if p.needs_key && token(p.kind).is_none() {
-                    Toast::need(format!("Falta el token de {}", p.name))
-                        .text("Pégalo en su ficha y pulsa «Guardar»")
-                        .go("Abrir IA", Place::Ai)
-                } else {
-                    Toast::done(format!("Ahora se usa {}", p.name))
-                });
-                crate::ai::assistant::reset(&session);
-                refresh(&session, ui);
-            }
-            Action::SaveProvider {
-                index,
-                key,
-                model,
-                base_url,
-            } => {
-                let Some(p) = PRESETS.get(*index) else {
-                    return true;
-                };
-                if let Some(key) = key
-                    && let Err(e) = secrets::set(p.id, key)
-                {
-                    tell(notice::failed("No se pudo guardar el token", &e));
-                    return true;
-                }
-                {
-                    let mut s = session.guard();
-                    let entry = s.settings.providers.entry(p.kind).or_default();
-                    entry.model = model.trim().to_string();
-                    entry.base_url = base_url.trim().to_string();
-                }
-                save(&session);
-                let toast = Toast::done(format!("{} guardado", p.name));
-                tell(if state.providers.active == *index {
-                    toast
-                } else {
-                    toast.act("Usar esta IA", Action::UseProvider(*index))
-                });
-                crate::ai::assistant::reset(&session);
-                refresh(&session, ui);
-            }
-            Action::DeleteKey(index) => {
-                let Some(p) = PRESETS.get(*index) else {
-                    return true;
-                };
-                match secrets::delete(p.id) {
-                    Ok(()) => tell(Toast::done(format!("Token de {} borrado", p.name))),
-                    Err(e) => tell(notice::failed("No se pudo borrar el token", &e)),
-                }
-                crate::ai::assistant::reset(&session);
-                refresh(&session, ui);
-            }
-            Action::TestProvider(index) => {
-                let Some(p) = PRESETS.get(*index) else {
-                    return true;
-                };
-                let resolved = {
-                    let s = session.guard();
-                    resolve(p.kind, &s.settings, s.profile.as_ref())
-                };
-                let ui = ui.clone();
-                let label = resolved.label();
-                ui.update(move |st| {
-                    st.providers.busy = true;
-                    st.providers.status = format!("Probando {label}…");
-                });
-                thread::spawn(move || {
-                    let toast = match test(&resolved) {
-                        Ok(_) => Toast::done("Conexión correcta").text(resolved.label()),
-                        Err(e) => {
-                            crate::infra::diagnostics::write(&format!("probar la IA: {e:#}"));
-                            notice::failed("No hubo conexión con la IA", &e)
-                        }
-                    };
-                    ui.update(move |st| {
-                        st.providers.busy = false;
-                        st.providers.status.clear();
-                        st.toast(toast);
-                    });
-                });
-            }
-            Action::RefreshModels => refresh_models(&session, ui),
-            Action::SetAutoHelp(value) => {
-                session.guard().settings.auto_help = *value;
-                save(&session);
-                refresh(&session, ui);
-            }
-            Action::OpenUrl(url) => {
-                if url.starts_with("https://") {
-                    let _ = open::that_detached(url);
-                }
-            }
-            _ => return false,
-        }
-        true
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,8 +263,7 @@ mod tests {
 
     #[test]
     fn ollama_uses_profile_model_and_local_url() {
-        let settings = Settings::default();
-        let r = resolve(ProviderKind::Ollama, &settings, None);
+        let r = resolve(ProviderKind::Ollama, None, None, None);
         assert_eq!(r.model, crate::system::profile::FALLBACK_OLLAMA_MODEL);
         assert_eq!(r.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
         assert!(preset(r.kind).local);
@@ -494,15 +271,11 @@ mod tests {
 
     #[test]
     fn saved_values_override_presets() {
-        let mut settings = Settings::default();
-        settings.providers.insert(
-            ProviderKind::LlamaCpp,
-            ProviderSettings {
-                model: "qwen3-4b".into(),
-                base_url: "http://127.0.0.1:1234/v1".into(),
-            },
-        );
-        let r = resolve(ProviderKind::LlamaCpp, &settings, None);
+        let saved = ProviderSettings {
+            model: "qwen3-4b".into(),
+            base_url: "http://127.0.0.1:1234/v1".into(),
+        };
+        let r = resolve(ProviderKind::LlamaCpp, Some(&saved), None, None);
         assert_eq!(r.model, "qwen3-4b");
         assert_eq!(r.base_url.as_deref(), Some("http://127.0.0.1:1234/v1"));
     }
@@ -513,32 +286,12 @@ mod tests {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
-        let mut r = resolve(ProviderKind::LlamaCpp, &Settings::default(), None);
+        let mut r = resolve(ProviderKind::LlamaCpp, None, None, None);
         r.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
         let started = std::time::Instant::now();
         let error = test(&r).unwrap_err();
         assert!(format!("{error:#}").starts_with("El servidor no responde"));
         assert!(started.elapsed() < Duration::from_secs(20));
         println!("tardó {:?}: {error:#}", started.elapsed());
-    }
-
-    #[test]
-    fn settings_round_trip() {
-        let mut settings = Settings {
-            active_provider: ProviderKind::Groq,
-            ..Default::default()
-        };
-        settings.providers.insert(
-            ProviderKind::Groq,
-            ProviderSettings {
-                model: "x".into(),
-                base_url: String::new(),
-            },
-        );
-        let json = serde_json::to_string(&settings).unwrap();
-        assert!(json.contains("\"activeProvider\":\"groq\""));
-        let back: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.active_provider, ProviderKind::Groq);
-        assert_eq!(back.providers[&ProviderKind::Groq].model, "x");
     }
 }

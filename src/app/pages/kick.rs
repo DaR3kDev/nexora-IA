@@ -9,8 +9,8 @@ use std::thread;
 use anyhow::{Context, Result, ensure};
 use nexora_ui::{Action, Bindings, Download, KickItem, Place, Toast, Ui};
 
-use crate::ai::providers::usage::short;
 use crate::app::notice;
+use crate::app::pages::providers::usage::short;
 use crate::app::pages::studio;
 use crate::app::session::{Shared, UiMutexExt};
 use crate::infra::process::is_cancelled;

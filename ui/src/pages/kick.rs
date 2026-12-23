@@ -3,38 +3,22 @@
 
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, IntoElement, ParentElement, Styled, div,
-    prelude::*, px, relative, rems, rgb,
+    prelude::*, px, rems, rgb,
 };
 
 use crate::parts::download::download_row;
 use crate::parts::icons::icon;
 use crate::parts::theme::{self, Tone};
 use crate::parts::widgets::{
-    Reachable, badge, button, caption, checkbox, danger_button, empty, field, heading, list_row,
-    pane, quiet_button, segmented,
+    Reachable, badge, button, caption, danger_button, empty, field, heading, list_row, pane,
 };
 use crate::shell::layout::Side;
 use crate::shell::window::MainWindow;
-use crate::state::{Action, KICK_HOURS, KICK_QUALITIES, KickChannel, KickState};
+use crate::state::{Action, KickChannel};
 
-fn length(secs: f64) -> String {
-    let minutes = (secs / 60.0).round() as u64;
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, m) => format!("{h} h {m:02} min"),
-    }
-}
-
-/// "1:30:00", "45:10" or minutes, as the logic reads it.
-fn seconds(text: &str) -> Option<f64> {
-    text.trim()
-        .split(':')
-        .try_fold((0.0, 0), |(total, n), part| {
-            let value = part.trim().parse::<u32>().ok()? as f64;
-            Some((total * 60.0 + value, n + 1))
-        })
-        .map(|(total, n)| if n == 1 { total * 60.0 } else { total })
-}
+mod followed;
+mod stretch;
+use self::stretch::{estimate, length, stretch, strip};
 
 /// 5975934 as "5,9 M", 59618 as "59.618".
 fn count(n: u64) -> String {
@@ -51,96 +35,6 @@ fn count(n: u64) -> String {
         out.push(digit);
     }
     out
-}
-
-/// "1:30:00", as it is written in the fields.
-fn clock(secs: f64) -> String {
-    let secs = secs.round() as u64;
-    format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-}
-
-/// The part of a stream that will be downloaded, in seconds.
-struct Stretch {
-    from: f64,
-    to: f64,
-    /// 0 = unknown.
-    whole: f64,
-}
-
-/// What is written in the fields, or what is wrong with it.
-fn stretch(k: &KickState, from: &str, to: &str) -> Result<Stretch, &'static str> {
-    let whole = k
-        .selected
-        .and_then(|i| k.items.get(i))
-        .map_or(0.0, |i| i.secs);
-    let time = |text: &str, empty: f64| {
-        if text.trim().is_empty() {
-            Some(empty)
-        } else {
-            seconds(text)
-        }
-    };
-    let (Some(from), Some(to)) = (time(from, 0.0), time(to, whole)) else {
-        return Err("Escribe los tiempos así: 1:30:00");
-    };
-    let to = if whole > 0.0 { to.min(whole) } else { to };
-    if to <= from && (whole > 0.0 || to > 0.0) {
-        return Err("El final tiene que ir después del comienzo");
-    }
-    Ok(Stretch { from, to, whole })
-}
-
-/// "1 h 00 min, hasta 1,6 GB".
-fn estimate(k: &KickState, s: &Stretch) -> String {
-    if s.to <= s.from {
-        return "Hasta el final del directo".into();
-    }
-    let rate = k.qualities.get(k.quality).map_or(0, |q| q.1) as f64;
-    let gigabytes = rate * (s.to - s.from) / 1e9;
-    format!(
-        "{}, hasta {} GB",
-        length(s.to - s.from),
-        format!("{gigabytes:.1}").replace('.', ",")
-    )
-}
-
-/// The whole stream as a strip, with the chosen part between two cut marks.
-fn strip(s: &Stretch) -> Option<Div> {
-    (s.whole > 0.0).then(|| {
-        let share = |secs: f64| relative((secs / s.whole) as f32);
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .relative()
-                    .h(px(24.))
-                    .rounded_sm()
-                    .bg(rgb(theme::RAISED))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(share(s.from))
-                            .w(share(s.to - s.from))
-                            // A few minutes of a long stream are still seen.
-                            .min_w(px(4.))
-                            .bg(rgb(theme::HOVER))
-                            .border_l_2()
-                            .border_r_2()
-                            .border_color(rgb(theme::ACCENT)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(caption(clock(0.0)))
-                    .child(caption(clock(s.whole))),
-            )
-    })
 }
 
 /// Share of the page for the streamers that are followed.
@@ -569,174 +463,6 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn kick_followed(&self, cx: &mut Context<Self>) -> AnyElement {
-        let k = &self.state.kick;
-        let view = cx.entity();
-        let change = |f: fn(&mut KickState, usize)| {
-            let view = view.clone();
-            move |value: usize, _: &mut gpui::Window, cx: &mut gpui::App| {
-                view.update(cx, |this, cx| {
-                    f(&mut this.state.kick, value);
-                    this.dispatch(Action::KickAutoChanged);
-                    cx.notify();
-                })
-            }
-        };
-        let toggle = |f: fn(&mut KickState, bool)| {
-            let view = view.clone();
-            move |value: bool, _: &mut gpui::Window, cx: &mut gpui::App| {
-                view.update(cx, |this, cx| {
-                    f(&mut this.state.kick, value);
-                    this.dispatch(Action::KickAutoChanged);
-                    cx.notify();
-                })
-            }
-        };
-        let hours = KICK_HOURS.map(|(name, _)| name);
-        let streamers = k.streamers.iter().enumerate().map(|(i, s)| {
-            let (channel, opened) = (s.channel.clone(), s.channel.clone());
-            let c = k.channels.get(&s.channel);
-            let about = match c.and_then(|c| c.live) {
-                Some(people) => badge(
-                    format!("En directo · {} viendo", count(people)),
-                    Tone::Accent,
-                )
-                .into_any_element(),
-                None if s.last.is_empty() => caption("Sin directos todavía").into_any_element(),
-                None => caption(format!("Último directo: {}", s.last)).into_any_element(),
-            };
-            let open = k.open.as_ref() == Some(&s.channel);
-            list_row(
-                ElementId::NamedInteger("kick-streamer".into(), i as u64),
-                open,
-            )
-            .flex()
-            .items_center()
-            .gap_3()
-            .h(px(56.))
-            .pr_1()
-            .on_click(cx.listener(move |this, _, _, cx| this.kick_open(opened.clone(), cx)))
-            .child(photo(c, &s.channel, 36.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(name(c, &s.channel).text_sm())
-                    .child(about),
-            )
-            .child(quiet_button(
-                ElementId::NamedInteger("unfollow".into(), i as u64),
-                "Quitar",
-                cx.listener(move |this, _, _, cx| {
-                    // Not a click on the row too.
-                    cx.stop_propagation();
-                    this.dispatch(Action::KickUnfollow(channel.clone()));
-                    cx.notify();
-                }),
-            ))
-        });
-        pane()
-            .id("kick-followed")
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading("Streamers que sigues"))
-                    .child(if k.auto && !k.streamers.is_empty() {
-                        badge("Vigilando", Tone::Ok).into_any_element()
-                    } else {
-                        badge("En pausa", Tone::Neutral).into_any_element()
-                    }),
-            )
-            .child(caption(
-                "Cuando uno termina un directo, Nexora lo descarga y saca los clips en segundo plano. Tiene que estar abierta; puede estar minimizada.",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(self.kick_channel.clone()))
-                    .child(button(
-                        "kick-follow",
-                        "Seguir",
-                        false,
-                        !k.busy,
-                        cx.listener(|this, _, _, cx| this.kick_follow(cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .id("kick-streamers")
-                    .flex_1()
-                    .min_h(px(120.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .overflow_y_scroll()
-                    .when(k.streamers.is_empty(), |d| {
-                        d.child(empty(
-                            "No sigues a ningún streamer",
-                            "Escribe arriba el nombre de su canal",
-                        ))
-                    })
-                    .children(streamers),
-            )
-            .child(checkbox(
-                "kick-auto",
-                "Sacar clips de cada directo nuevo",
-                k.auto,
-                true,
-                toggle(|k, v| k.auto = v),
-            ))
-            .child(field(
-                "Calidad",
-                segmented(
-                    "kick-auto-quality",
-                    &KICK_QUALITIES,
-                    k.auto_quality,
-                    true,
-                    change(|k, v| k.auto_quality = v),
-                ),
-            ))
-            .child(field(
-                "Cuánto usar, desde el comienzo del directo",
-                segmented(
-                    "kick-auto-hours",
-                    &hours,
-                    k.auto_hours,
-                    true,
-                    change(|k, v| k.auto_hours = v),
-                ),
-            ))
-            .child(checkbox(
-                "kick-auto-delete",
-                "Borrar el directo descargado al tener los clips",
-                k.auto_delete,
-                true,
-                toggle(|k, v| k.auto_delete = v),
-            ))
-            .children(k.auto_download.as_ref().map(download_row))
-            .when(!k.auto_status.is_empty(), |d| {
-                d.child(caption(k.auto_status.clone()))
-            })
-            .child(button(
-                "kick-check",
-                "Buscar directos nuevos ahora",
-                false,
-                k.auto && !k.streamers.is_empty(),
-                cx.listener(|this, _, _, cx| {
-                    this.dispatch(Action::KickCheck);
-                    cx.notify();
-                }),
-            ))
-            .into_any_element()
-    }
-
     pub(crate) fn render_kick(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.kick_loaded != self.state.kick.version {
             self.kick_loaded = self.state.kick.version;
@@ -753,28 +479,6 @@ impl MainWindow {
             cx,
         )
     }
-}
-
-#[test]
-fn estimates_the_download() {
-    let k = KickState {
-        items: vec![crate::state::KickItem {
-            title: String::new(),
-            secs: 7200.0,
-            ..Default::default()
-        }],
-        selected: Some(0),
-        qualities: vec![("720p60".into(), 436_000)],
-        ..Default::default()
-    };
-    let estimate = |from: &str, to: &str| match stretch(&k, from, to) {
-        Ok(s) => crate::pages::kick::estimate(&k, &s),
-        Err(why) => why.into(),
-    };
-    assert_eq!(estimate("", ""), "2 h 00 min, hasta 3,1 GB");
-    assert_eq!(estimate("30", "1:00:00"), "30 min, hasta 0,8 GB");
-    assert!(estimate("x", "").contains("1:30:00"));
-    assert!(estimate("90", "10:00").contains("después"));
 }
 
 #[test]

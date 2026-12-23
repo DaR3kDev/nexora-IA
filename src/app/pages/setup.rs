@@ -7,12 +7,13 @@ use nexora_ui::{Action, Bindings, Download, Stage, Toast, ToolItem, Ui};
 
 use crate::ai::Ollama;
 use crate::ai::whisper::{self, models};
+use crate::app::installer::{self, Outcome, Tool};
 use crate::app::notice;
 use crate::app::session::{Shared, UiMutexExt};
+use crate::app::settings::Settings;
 use crate::infra::process::is_cancelled;
 use crate::infra::{diagnostics, home, process};
 use crate::system::hardware;
-use crate::system::installer::{self, Outcome, Tool};
 use crate::system::profile::Profile;
 use crate::video::media::encoder;
 
@@ -80,7 +81,7 @@ fn tool_for_row(name: &str) -> Option<Tool> {
 /// Tools and models status for the setup page (and for `--hardware`).
 pub fn tool_status(
     profile: &Profile,
-    settings: &home::Settings,
+    settings: &Settings,
     encoder: Option<&encoder::EncoderConfig>,
 ) -> Vec<ToolItem> {
     let tool = |tool: Tool, name: &str, found: Option<std::path::PathBuf>, missing: &str| {
@@ -196,7 +197,7 @@ pub fn detect(session: Shared, ui: Ui) {
     });
     thread::spawn(move || {
         let hw = hardware::detect();
-        let profile = Profile::for_this(&hw);
+        let profile = Profile::with(&hw, whisper::vulkan::usable());
         let software_only = session.guard().settings.software_encoder;
         let enc = encoder::choose(&profile, software_only);
         let settings = session.guard().settings.clone();
@@ -230,15 +231,12 @@ pub fn detect(session: Shared, ui: Ui) {
                 };
             }
         });
-        crate::ai::providers::refresh(&session, &ui);
+        super::providers::refresh(&session, &ui);
     });
 }
 
 /// Marks the setup page busy; `None` if something else is already running there.
-fn begin(
-    session: &Shared,
-    ui: &Ui,
-) -> Option<(Profile, home::Settings, std::sync::Arc<AtomicBool>)> {
+fn begin(session: &Shared, ui: &Ui) -> Option<(Profile, Settings, std::sync::Arc<AtomicBool>)> {
     let (profile, settings, cancel) = {
         let mut s = session.guard();
         let profile = s.profile.clone()?;
@@ -268,7 +266,7 @@ fn finish(session: Shared, ui: Ui, toast: Toast) {
 }
 
 /// Names of the Whisper model and the Ollama model to use.
-fn model_names(profile: &Profile, settings: &home::Settings) -> (String, String) {
+fn model_names(profile: &Profile, settings: &Settings) -> (String, String) {
     let whisper = settings.whisper_model.as_ref();
     let llm = settings.ollama_model.as_ref();
     (

@@ -12,16 +12,17 @@ use nexora_ui::{
     Toast, Ui, VideoItem, WindowSize,
 };
 
-use crate::ai::assistant;
 use crate::ai::moments::rating::Keep;
 use crate::ai::moments::taste;
-use crate::ai::providers::{self, ProviderKind};
+use crate::ai::providers::ProviderKind;
 use crate::ai::whisper;
+use crate::app::pages::assistant;
 use crate::app::pages::history;
 use crate::app::pages::skills;
 use crate::app::session::{Shared, UiMutexExt};
+use crate::app::settings::{self, Settings};
 use crate::app::{fonts, notice};
-use crate::infra::home::{self, Settings};
+use crate::infra::home;
 use crate::infra::process::is_cancelled;
 use crate::infra::{awake, diagnostics, notify, process};
 use crate::video::clip::editor::{Camera, Layout};
@@ -74,7 +75,7 @@ fn videos_view(videos: &[PathBuf]) -> Vec<VideoItem> {
 }
 
 fn save(settings: &Settings) {
-    if let Err(e) = home::save_settings(settings) {
+    if let Err(e) = settings::save(settings) {
         diagnostics::write(&format!("no se pudieron guardar los ajustes: {e:#}"));
     }
 }
@@ -379,7 +380,7 @@ pub fn launch(session: &Shared, ui: &Ui, background: Option<Background>) -> Resu
             language: s.settings.language.clone(),
             microphone: s.settings.microphone,
             ollama_model,
-            remote_ai: providers::remote_for_job(&s.settings, Some(&profile)),
+            remote_ai: s.settings.remote_ai(Some(&profile)),
             whisper_model: s.settings.whisper_model.clone(),
             keep_temp: false,
         };

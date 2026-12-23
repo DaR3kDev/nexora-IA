@@ -118,9 +118,12 @@ fn labels_for_every_tool() {
 #[test]
 #[ignore = "needs Ollama and its model"]
 fn talks_with_the_local_ai() {
-    let settings = crate::infra::home::load_settings();
-    let profile = crate::system::profile::Profile::for_this(&crate::system::hardware::detect());
-    let mut resolved = providers::resolve(ProviderKind::Ollama, &settings, Some(&profile));
+    let settings = crate::app::settings::load();
+    let profile = crate::system::profile::Profile::with(
+        &crate::system::hardware::detect(),
+        crate::ai::whisper::vulkan::usable(),
+    );
+    let mut resolved = settings.provider(ProviderKind::Ollama, Some(&profile));
     if std::env::var_os("NEXORA_SMALL").is_some() {
         resolved.context = 0;
     }
