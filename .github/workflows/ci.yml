@@ -45,7 +45,7 @@ jobs:
             echo "::error::Cargo.toml dice $app y ui/Cargo.toml dice $ui"
             exit 1
           fi
-          sh .github/notes.sh "$app" > /dev/null
+          sh .github/release.sh "$app" > /dev/null
 
   format:
     name: Formato
