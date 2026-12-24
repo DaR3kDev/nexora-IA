@@ -17,7 +17,7 @@ runs:
     - name: Toolchain (rust-toolchain.toml)
       shell: bash
       run: rustup show
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry

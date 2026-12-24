@@ -151,8 +151,8 @@ fn newest(releases: &serde_json::Value) -> Option<Release> {
 fn sha256_of(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    crate::infra::hash::feed(&mut file, &mut hasher)?;
+    Ok(crate::infra::hash::hex(hasher.finalize()))
 }
 
 /// The `.old` path the running executable is moved to.

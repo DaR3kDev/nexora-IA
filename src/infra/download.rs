@@ -64,7 +64,7 @@ pub fn to_file_checked(
     let mut hasher = sha256.map(|_| Sha256::new());
     let have = match &mut hasher {
         Some(hasher) => std::fs::File::open(&part)
-            .and_then(|mut file| std::io::copy(&mut file, hasher))
+            .and_then(|mut file| crate::infra::hash::feed(&mut file, hasher))
             .unwrap_or(0),
         None => 0,
     };
@@ -129,7 +129,7 @@ pub fn to_file_checked(
         bail!("Descarga incompleta ({done} de {total} bytes): {url}");
     }
     if let (Some(hasher), Some(expected)) = (hasher, sha256)
-        && !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+        && !crate::infra::hash::hex(hasher.finalize()).eq_ignore_ascii_case(expected)
     {
         let _ = std::fs::remove_file(&part);
         bail!("El archivo descargado no es el esperado y se borró: {url}");

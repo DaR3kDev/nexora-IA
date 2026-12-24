@@ -49,7 +49,10 @@ impl Key<'_> {
             self.language,
             self.block_secs
         );
-        Some(dir.join(format!("{:x}.json", Sha256::digest(text))))
+        Some(dir.join(format!(
+            "{}.json",
+            crate::infra::hash::hex(Sha256::digest(text))
+        )))
     }
 }
 

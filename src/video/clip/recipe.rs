@@ -72,7 +72,7 @@ pub fn nearby(segments: &[Segment], start: f64, end: f64) -> Vec<Segment> {
 fn file(dir: &Path, clip: &Path) -> Result<PathBuf> {
     let clip = clip.canonicalize()?;
     let key = Sha256::digest(clip.to_string_lossy().as_bytes());
-    Ok(dir.join(format!("{key:x}.json")))
+    Ok(dir.join(format!("{}.json", crate::infra::hash::hex(key))))
 }
 
 pub fn save(dir: &Path, clip: &Path, recipe: Recipe) -> Result<()> {
