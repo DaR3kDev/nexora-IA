@@ -56,6 +56,7 @@ Arquitectura tomada como referencia de LongshotLauncher, con la interfaz en gpui
 - Errores con `anyhow`; escritura de archivos con `fsx::atomic_write`; registro con
   `diagnostics::write`.
 
+- `README.md` es la portada, corta y para quien usa la app; el detalle va en `docs/`, un archivo por tema.
 - `packaging/`: los instaladores de cada sistema, que arma el CI. Instalan para el usuario, sin administrador, para que
   el actualizador pueda reemplazar el ejecutable. `firmar.sh` firma cada versión publicada; la clave privada nunca se
   sube al repositorio ni a GitHub.
