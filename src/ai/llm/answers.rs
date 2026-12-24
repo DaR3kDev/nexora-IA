@@ -18,7 +18,10 @@ pub type Items = Vec<Item>;
 
 pub fn file(dir: &Path, model: &str, prompt: &str) -> PathBuf {
     let text = format!("v1\n{model}\n{prompt}");
-    dir.join(format!("{:x}.json", Sha256::digest(text)))
+    dir.join(format!(
+        "{}.json",
+        crate::infra::hash::hex(Sha256::digest(text))
+    ))
 }
 
 /// `None` if it was not asked before, or the file cannot be read.

@@ -27,7 +27,7 @@ jobs:
     name: Reglas
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: A main solo llega lo probado en developer
         if: github.event_name == 'pull_request' && github.base_ref == 'main'
         env:
@@ -51,7 +51,7 @@ jobs:
     name: Formato
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show
       - run: cargo fmt --all --check
 
@@ -64,7 +64,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/prepare
         with:
           cache: test
@@ -86,7 +86,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/prepare
         with:
           cache: release
@@ -115,7 +115,7 @@ jobs:
             macOS) sh packaging/macos.sh "$version" "$arch" ;;
             Linux) sh packaging/linux.sh "$arch" ;;
           esac
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: NexoraIA-${{ runner.os }}
           path: dist/*
