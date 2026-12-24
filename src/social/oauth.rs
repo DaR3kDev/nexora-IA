@@ -75,7 +75,7 @@ pub fn challenge(network: Network, verifier: &str) -> String {
     let hash = Sha256::digest(verifier.as_bytes());
     match network {
         // TikTok departs from the standard for desktop apps.
-        Network::TikTok => format!("{hash:x}"),
+        Network::TikTok => crate::infra::hash::hex(hash),
         _ => URL_SAFE_NO_PAD.encode(hash),
     }
 }

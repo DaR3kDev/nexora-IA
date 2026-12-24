@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod disk;
 pub mod download;
 pub mod fsx;
+pub mod hash;
 pub mod home;
 pub mod instance;
 pub mod notify;

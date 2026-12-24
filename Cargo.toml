@@ -49,12 +49,12 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 # Actualizador: verifica la suma SHA-256 de la nueva versión antes de instalarla.
-sha2 = "0.10"
+sha2 = "0.11"
 # Actualizador: comprueba la firma (ureq ya la trae).
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 # Vinculación de redes sociales (OAuth con PKCE).
-base64 = "0.22"
-getrandom = "0.3"
+base64 = "0.23"
+getrandom = "0.4"
 # Aviso del sistema cuando terminan los clips (Windows, macOS y Linux).
 notify-rust = "4"
 # Sonido de la vista previa del editor (WASAPI, CoreAudio, ALSA). Decodifica FFmpeg.
