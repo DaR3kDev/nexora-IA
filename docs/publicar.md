@@ -6,8 +6,11 @@
    ese número en `CHANGELOG.md` a lo que estaba «Sin publicar» y llévala a `developer`.
 2. Pasa `developer` a `main` con un pull request.
 3. En `main`, crea la etiqueta `nexora-vX.Y.Z` con ese mismo número y súbela.
-4. Cuando esté publicada, firma con `git firmar X.Y.Z` y arrastra los tres archivos `.sig` a la versión en GitHub.
-   Hasta entonces la app no la ofrece como actualización.
+4. Ejecuta `git firmar X.Y.Z`: espera a que se publique, la firma y sube las firmas. Hasta entonces la app no la ofrece
+   como actualización.
+
+Para subirlas usa [GitHub CLI](https://cli.github.com), con la sesión iniciada una vez (`gh auth login`). Sin él, deja las
+firmas en `dist/` para arrastrarlas a la versión en GitHub.
 
 La firma usa una clave que solo está en el equipo de quien publica (`~/.nexora-firma/clave.pem`), así que entrar en la
 cuenta de GitHub no basta para colar otro programa. Guarda una copia en otro sitio: si se pierde, las apps ya
