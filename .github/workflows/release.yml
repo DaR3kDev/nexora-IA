@@ -49,7 +49,7 @@ jobs:
           merge-multiple: true
       # Las tres a la vez: nadie ve una versión a la que le falta su sistema.
       - run: |
-          sh .github/notes.sh "${GITHUB_REF_NAME#nexora-v}" > notas.md
+          sh .github/release.sh "${GITHUB_REF_NAME#nexora-v}" > notas.md
           gh release create "$GITHUB_REF_NAME" dist/* --title "Nexora IA ${GITHUB_REF_NAME#nexora-v}" --notes-file notas.md --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}

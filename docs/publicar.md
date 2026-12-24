@@ -15,7 +15,7 @@ instaladas no aceptarán más actualizaciones. En un equipo nuevo, copia la clav
 `git config alias.firmar '!sh packaging/firmar.sh'`.
 
 `release.yml` comprueba que la etiqueta coincida y salga de `main`, repite las pruebas, compila Windows, macOS y Linux y
-adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release, con lo que dice `CHANGELOG.md` de esa versión. El repositorio debe ser
+adjunta `NexoraIA-<so>-<arq>[.exe]` y su `.sha256` a la release, con la bienvenida y las descargas de `.github/release.sh` y lo que dice `CHANGELOG.md` de esa versión. El repositorio debe ser
 público (o definir `NEXORA_UPDATE_REPO` con otro público) para que la app pueda consultarlo.
 
 ## Instaladores

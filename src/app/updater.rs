@@ -129,12 +129,7 @@ fn newest(releases: &serde_json::Value) -> Option<Release> {
         else {
             continue;
         };
-        let notes: String = release["body"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(2000)
-            .collect();
+        let notes = whats_new(release["body"].as_str().unwrap_or_default());
         return Some(Release {
             version: parse_version(tag)
                 .map(|(a, b, c)| format!("{a}.{b}.{c}"))
@@ -146,6 +141,16 @@ fn newest(releases: &serde_json::Value) -> Option<Release> {
         });
     }
     None
+}
+
+/// What changed, without the welcome and the downloads that `.github/release.sh` adds for GitHub.
+fn whats_new(body: &str) -> String {
+    let body = body.replace("\r\n", "\n");
+    let news = match body.split_once("\n## Novedades\n") {
+        Some((_, rest)) => rest.rsplit_once("\n---\n").map_or(rest, |(news, _)| news),
+        None => &body,
+    };
+    news.trim().chars().take(2000).collect()
 }
 
 fn sha256_of(path: &Path) -> Result<String> {
@@ -377,6 +382,15 @@ mod tests {
         assert!(is_newer("nexora-v0.10.0", "0.9.9"));
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("latest", "0.2.0"));
+    }
+
+    #[test]
+    fn the_app_shows_only_the_news() {
+        let page = "## Hola\r\n\r\nDescargas\r\n\r\n## Novedades\r\n\r\n- Algo nuevo\r\n\r\n---\r\n\r\nGracias";
+        assert_eq!(whats_new(page), "- Algo nuevo");
+        assert_eq!(whats_new("Solo esto"), "Solo esto");
+        let script = include_str!("../../.github/release.sh").replace("\r\n", "\n");
+        assert_eq!(whats_new(&script), "$notes");
     }
 
     #[test]
